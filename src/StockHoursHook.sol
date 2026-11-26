@@ -51,8 +51,9 @@ contract StockHoursHook is BaseHook {
         uint24 closedFee;
         uint24 staleFee;
         uint16 rampSeconds;
-        /// @dev Open-session age cap for this pool's feed. Set it from that feed's heartbeat.
+        /// @notice Per-feed open-session staleness threshold, in seconds. Set it from that feed's heartbeat.
         uint32 staleAfter;
+        /// @notice Closed-hours age cap, in seconds. A readable feed older than this is stale while the session is closed.
         uint32 closedStaleThreshold;
         bool exists;
         address oracle;
@@ -109,6 +110,8 @@ contract StockHoursHook is BaseHook {
     mapping(uint32 yyyymmdd => uint8 kind) public dayKindOf;
 
     event PoolInitialized(PoolId indexed poolId);
+    /// @notice Emitted when a pool id is registered for the first time. `oracle` is the feed for that pool.
+    event PoolRegistered(PoolId indexed poolId, address oracle);
     event PoolConfigured(
         PoolId indexed poolId,
         uint24 baseFee,
@@ -257,8 +260,16 @@ contract StockHoursHook is BaseHook {
 
     // ----------------------------------------------- Views -----------------------------------------------
 
-    function getPoolConfig(PoolId id) external view returns (PoolConfig memory) {
+    /// @notice Registration and fee config for `id`.
+    /// @return config `staleAfter` is the per-feed open-session staleness threshold (set from that feed's heartbeat).
+    ///         `closedStaleThreshold` is the closed-hours age cap. `exists` is false until `configurePool`.
+    function getPoolConfig(PoolId id) external view returns (PoolConfig memory config) {
         return _configs[id];
+    }
+
+    /// @notice True once the owner has registered `id` with `configurePool`.
+    function isRegistered(PoolId id) external view returns (bool) {
+        return _configs[id].exists;
     }
 
     /// @notice Regime and trading fee a swap in this block would be charged.
@@ -448,6 +459,7 @@ contract StockHoursHook is BaseHook {
         address oracle
     ) internal {
         PoolConfig storage cfg = _configs[id];
+        if (!cfg.exists) emit PoolRegistered(id, oracle);
         cfg.baseFee = baseFee;
         cfg.closedFee = closedFee;
         cfg.staleFee = staleFee;

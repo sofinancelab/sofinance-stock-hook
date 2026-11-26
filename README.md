@@ -91,14 +91,53 @@ The address is mined so the lowest 14 bits are `AFTER_INITIALIZE | BEFORE_SWAP` 
 
 `beforeSwap` also writes the fee into pool storage with `updateDynamicLPFee` when it changed, so `StateLibrary.getSlot0` matches the fee the next swap will charge. The value the swap actually charges is the override returned from the hook. The stored fee is for readers.
 
-View functions, for a UI or a later MCP tool:
+View functions, for a UI or an off-chain adapter:
 
+- `isRegistered(poolId)` is true after `configurePool` has registered that id.
+- `getPoolConfig(poolId)` returns the pool config. `staleAfter` is the per-feed open-session staleness threshold, set from that feed's heartbeat. `closedStaleThreshold` is the closed-hours age cap.
 - `quoteFee(poolId)` returns the regime and the fee at `block.timestamp`.
 - `getStatus(poolId)` and `getStatusAt(poolId, asOf)` return the regime, the fee, whether the session is open, whether the feed is stale, the New York date, and the oracle observation.
 - `describeClock(timestamp)` returns the exchange clock with no ramp applied.
 
+`PoolRegistered` is emitted once, when the owner registers a pool id. Later edits emit `PoolConfigured` and do not emit `PoolRegistered` again.
+
+```solidity
+/// @dev PoolId is bytes32 on the ABI. Regime is uint8: Open 0, Ramping 1, Closed 2, Stale 3.
+interface IStockHoursHook {
+    struct PoolConfig {
+        uint24 baseFee;
+        uint24 closedFee;
+        uint24 staleFee;
+        uint16 rampSeconds;
+        uint32 staleAfter; // per-feed open-session staleness threshold, set from that feed's heartbeat
+        uint32 closedStaleThreshold;
+        bool exists;
+        address oracle;
+    }
+
+    function isRegistered(bytes32 poolId) external view returns (bool);
+
+    function getPoolConfig(bytes32 poolId) external view returns (PoolConfig memory config);
+
+    function quoteFee(bytes32 poolId) external view returns (uint8 regime, uint24 fee);
+
+    event PoolRegistered(bytes32 indexed poolId, address oracle);
+    event PoolConfigured(
+        bytes32 indexed poolId,
+        uint24 baseFee,
+        uint24 closedFee,
+        uint24 staleFee,
+        uint32 staleAfter,
+        uint32 closedStaleThreshold,
+        uint16 rampSeconds,
+        address oracle
+    );
+}
+```
+
 Events:
 
+- `PoolRegistered` once per pool id, with the oracle registered for that pool.
 - `FeeApplied` on every swap: pool, regime, fee, whether the market is open, whether the feed is stale, oracle timestamp.
 - `RegimeChanged` when the regime changes. The first observation reports previous regime `255`.
 - `PoolInitialized`, `PoolConfigured`, `DefaultsUpdated`, `HolidaySet`, and the two ownership events.
@@ -116,14 +155,14 @@ forge snapshot --match-test test_snapshot_swapGas_hookVsPlain --snap .gas-snapsh
 
 | | Gas |
 | --- | ---: |
-| Hook, warm swap | 164,151 |
+| Hook, warm swap | 164,173 |
 | Static fee, warm swap | 120,111 |
-| Warm overhead | 44,040 |
-| Hook, first swap (writes regime and fee) | 212,253 |
+| Warm overhead | 44,062 |
+| Hook, first swap (writes regime and fee) | 212,275 |
 | Static fee, first swap | 143,207 |
-| Cold overhead | 69,046 |
+| Cold overhead | 69,068 |
 
-Both sides include the test router. A live Chainlink or Pyth staticcall costs more than the mock and was not measured on a fork. The hook runtime is 15,068 bytes, under the 24 KB limit.
+Both sides include the test router. A live Chainlink or Pyth staticcall costs more than the mock and was not measured on a fork. The hook runtime is 15,240 bytes, under the 24 KB limit.
 
 ## Tests
 

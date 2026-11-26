@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.26;
 
+import {Vm} from "forge-std/Vm.sol";
 import {IHooks} from "@uniswap/v4-core/src/interfaces/IHooks.sol";
 import {CustomRevert} from "@uniswap/v4-core/src/libraries/CustomRevert.sol";
 import {Hooks} from "@uniswap/v4-core/src/libraries/Hooks.sol";
@@ -352,6 +353,8 @@ contract StockHoursHookTest is Fixture {
 
     function test_ownerSettersEmit() public {
         PoolKey memory key = _hookKey(60);
+        vm.expectEmit(true, false, false, true);
+        emit StockHoursHook.PoolRegistered(key.toId(), address(oracle));
         vm.expectEmit(true, true, true, true);
         emit StockHoursHook.PoolConfigured(key.toId(), 3_000, 10_000, 30_000, 1 hours, 4 days, 0, address(oracle));
         hook.configurePool(key, 3_000, 10_000, 30_000, 1 hours, 4 days, 0, address(oracle));
@@ -404,6 +407,41 @@ contract StockHoursHookTest is Fixture {
         assertFalse(status.oracleOk);
         assertEq(status.oraclePrice, 0);
         assertEq(hook.getPoolConfig(later.toId()).oracle, address(0));
+    }
+
+    function test_isRegisteredAndConfigThresholds() public {
+        PoolKey memory key = _hookKey(60);
+        assertFalse(hook.isRegistered(key.toId()));
+
+        StockHoursHook.PoolConfig memory empty = hook.getPoolConfig(key.toId());
+        assertEq(empty.staleAfter, 0);
+        assertEq(empty.closedStaleThreshold, 0);
+        assertFalse(empty.exists);
+
+        vm.expectEmit(true, false, false, true);
+        emit StockHoursHook.PoolRegistered(key.toId(), address(oracle));
+        hook.configurePool(key, 3_000, 10_000, 30_000, 24 hours, 4 days, 0, address(oracle));
+
+        assertTrue(hook.isRegistered(key.toId()));
+        StockHoursHook.PoolConfig memory cfg = hook.getPoolConfig(key.toId());
+        assertEq(cfg.staleAfter, 24 hours);
+        assertEq(cfg.closedStaleThreshold, 4 days);
+        assertEq(cfg.oracle, address(oracle));
+        assertTrue(cfg.exists);
+
+        // A later edit is a config change, not a second registration.
+        vm.recordLogs();
+        hook.configurePool(key, 3_000, 10_000, 30_000, 24 hours, 5 days, 0, address(oracle));
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        bytes32 registered = keccak256("PoolRegistered(bytes32,address)");
+        uint256 registrations;
+        for (uint256 i; i < logs.length; ++i) {
+            if (logs[i].topics[0] == registered) registrations++;
+        }
+        assertEq(registrations, 0);
+        cfg = hook.getPoolConfig(key.toId());
+        assertEq(cfg.staleAfter, 24 hours);
+        assertEq(cfg.closedStaleThreshold, 5 days);
     }
 
     function test_preconfigureSurvivesInitialize() public {
