@@ -217,11 +217,21 @@ The tests cover regime transitions, both 2026 DST boundaries, the 2026 and 2027 
 
 ## Deploy
 
-`DeployBaseSepolia`, `ConfigurePool`, and `InitializePool` revert unless the chain id is 84532. They use the official Uniswap v4 PoolManager on Base Sepolia, `0x05E73354cFDd6745C338b50BcFDfA3Aa6fA03408`, from the Base Sepolia row of the Uniswap v4 deployments page: <https://developers.uniswap.org/docs/protocols/v4/deployments>. The address is hardcoded. There is no environment override. No key in this repo is funded, and these commands are not meant to be run until one is. Nothing here is broadcast by the tests.
+`DeployBaseSepolia`, `ConfigurePool`, and `InitializePool` revert unless the chain id is 84532. They use the official Uniswap v4 PoolManager on Base Sepolia, `0x05E73354cFDd6745C338b50BcFDfA3Aa6fA03408`, from the Base Sepolia row of the Uniswap v4 deployments page: <https://developers.uniswap.org/docs/protocols/v4/deployments>. The address is hardcoded. There is no environment override. No key in this repo is funded, and these commands are not meant to be run until one is. The tests do not broadcast to a public network.
 
-Register the pool with `ConfigurePool` before `InitializePool`. Initialize reverts with `PoolNotRegistered` otherwise. Pool creation must call `PoolManager.initialize` directly from the owner key. `InitializePool` does that. A router or the PositionManager is `sender` inside `afterInitialize`, and that reverts `NotOwner`.
+`DeployBaseSepolia` opens the demo pool from the owner key. The broadcaster is the constructor owner. It calls `setDefaults`, deploys two test tokens, calls `configurePool`, then calls `PoolManager.initialize` itself with `DYNAMIC_FEE_FLAG` (`0x800000`). `configurePool` has to come first: `afterInitialize` reverts `PoolNotRegistered` otherwise. A router or the PositionManager is `sender` inside `afterInitialize`, and that reverts `NotOwner`. No liquidity is added. When the script deploys the mock oracle, it pushes one test print after initialize. The hook has no other post-initialize setter. If `HOOK_OWNER` is a different address, `transferOwnership` is the last call. That address must `acceptOwnership` before it can change the pool. The pool already exists. Passing `HOOK_OWNER` as the constructor owner reverts `NotOwner` on `setDefaults`. The CREATE2 address is mined with the constructor owner, which is the broadcaster.
 
-`DeployBaseSepolia` constructs the hook owned by the broadcaster, calls `setDefaults` from that key, then calls `transferOwnership` only when `HOOK_OWNER` is a different address. That address must call `acceptOwnership` before it can configure or initialize a pool. Passing `HOOK_OWNER` as the constructor owner reverts `NotOwner` on `setDefaults`. The CREATE2 address is mined with the constructor owner, which is the broadcaster.
+There is no official tokenized-stock test token on Base Sepolia, and a 6-decimal test USD does not fit this 18-decimal 1:1 pool. The script deploys `SoFinance Test Stock` (`tSTOCK`) and `SoFinance Test USD` (`tUSDC`). Both names are test-only.
+
+The script logs the hook, the PoolKey (`currency0`, `currency1`, `fee`, `tickSpacing`, `hooks`), and the PoolId. It writes `deployments/base-sepolia.json`. Forge does not hand the transaction hash back to the script, so after a broadcast run:
+
+```bash
+python3 script/fill_base_sepolia_deployment.py
+```
+
+That fills `initializeTx` from the `PoolManager.initialize` receipt and checks the log against the file. The file is local output. It is not a public deployment.
+
+`ConfigurePool` and `InitializePool` are for a later pool. `InitializePool` also calls `PoolManager.initialize` from the owner key. Register that pool before initializing it.
 
 Copy `.env.example` to `.env`.
 
@@ -229,8 +239,8 @@ Copy `.env.example` to `.env`.
 | --- | --- |
 | `PRIVATE_KEY` | Base Sepolia deploy, configure, initialize. A testnet key only. |
 | `BASE_SEPOLIA_RPC_URL` | `forge script --rpc-url base_sepolia`. Default `https://sepolia.base.org`. |
-| `HOOK_OWNER` | Optional. Defaults to the key's address, which stays the owner. A different address is only the pending owner until it calls `acceptOwnership`. |
-| `ORACLE_ADDRESS` | Optional. An `IPriceOracle`. If unset, the Base Sepolia script deploys `MockPriceOracle`. The mock starts empty, so a registered pool uses the stale fee until the script or the owner pushes an update. |
+| `HOOK_OWNER` | Optional. Defaults to the key's address, which stays the owner. A different address receives `transferOwnership` after the demo pool exists, and must call `acceptOwnership` before it can change the pool. |
+| `ORACLE_ADDRESS` | Optional. An `IPriceOracle`. If unset, the Base Sepolia script deploys `MockPriceOracle` and pushes one test print after initialize. |
 | `HOOK`, `CURRENCY0`, `CURRENCY1` | Configure and initialize. Currencies must already be sorted (`currency0 < currency1`). |
 | `TICK_SPACING`, `SQRT_PRICE_X96` | Optional. Default spacing 60, price 1:1. |
 | `BASE_FEE`, `CLOSED_FEE`, `STALE_FEE`, `STALE_AFTER`, `CLOSED_STALE_THRESHOLD`, `RAMP_SECONDS` | Optional. The defaults in the table above. `STALE_AFTER` should match the feed heartbeat (see above). `CLOSED_STALE_THRESHOLD` defaults to 345600 (4 days). |
@@ -242,17 +252,24 @@ anvil
 forge script script/DeployAnvil.s.sol --rpc-url anvil --broadcast
 ```
 
-Base Sepolia (chain id 84532) only:
+Base Sepolia (chain id 84532) only, once a testnet key is funded:
 
 ```bash
 forge script script/DeployBaseSepolia.s.sol --rpc-url base_sepolia --broadcast
-forge script script/ConfigurePool.s.sol --rpc-url base_sepolia --broadcast
-forge script script/InitializePool.s.sol --rpc-url base_sepolia --broadcast
+python3 script/fill_base_sepolia_deployment.py
+```
+
+`ConfigurePool` and `InitializePool` are the same chain, for a pool other than the one `DeployBaseSepolia` just opened.
+
+Local rehearsal of that demo pool, still not Base Sepolia. Anvil is started with chain id 84532 and the official PoolManager address is pointed at a local PoolManager. The signer is Anvil's public default account:
+
+```bash
+bash script/verify-base-sepolia-anvil.sh
 ```
 
 `InitializePool` does not add liquidity. The hook is mined and deployed through the deterministic CREATE2 factory `0x4e59b44847b379578588920cA78FbF26c0B4956C`, which is what `forge script --broadcast` uses for a salted `new`. The broadcaster's address is not part of the hook address. The constructor arguments are the PoolManager and the owner. Mining against the broadcaster produces an address without the `0x1080` flags, and the constructor reverts `HookAddressNotValid`.
 
-The tests do not broadcast to a public network. `test_factoryDeployHasHookFlags` deploys through that factory. `script/ci-anvil-deploy.sh` broadcasts `DeployAnvil` to a local Anvil node, and CI runs that script. `script/MeasureGas.s.sol` is the separate-transaction gas measurement, also local Anvil only.
+The tests do not broadcast to a public network. `test_factoryDeployHasHookFlags` deploys through that factory. `script/ci-anvil-deploy.sh` broadcasts `DeployAnvil` to a local Anvil node. `script/verify-base-sepolia-anvil.sh` rehearses the Base Sepolia demo pool on a local Anvil node. CI runs both. `script/MeasureGas.s.sol` is the separate-transaction gas measurement, also local Anvil only.
 
 ## Two-minute demo
 

@@ -18,3 +18,5 @@ jobs:
         run: forge test
       - name: broadcast DeployAnvil on a local anvil
         run: bash script/ci-anvil-deploy.sh
+      - name: rehearse the Base Sepolia demo pool on a local anvil
+        run: bash script/verify-base-sepolia-anvil.sh
