@@ -123,6 +123,8 @@ interface IStockHoursHook {
     function quoteFee(bytes32 poolId) external view returns (uint8 regime, uint24 fee);
 
     event PoolRegistered(bytes32 indexed poolId, address oracle);
+    event FeeApplied(bytes32 indexed poolId, uint8 regime, bool feedStale);
+    event RegimeChanged(bytes32 indexed poolId, uint8 previousRegime, uint8 newRegime, uint24 fee);
     event PoolConfigured(
         bytes32 indexed poolId,
         uint24 baseFee,
@@ -136,7 +138,7 @@ interface IStockHoursHook {
 }
 ```
 
-Events:
+Events: `PoolRegistered`, `FeeApplied`, `RegimeChanged`, `PoolInitialized`, `PoolConfigured`, `DefaultsUpdated`, `HolidaySet`, `OwnershipTransferStarted`, `OwnershipTransferred`.
 
 - `PoolRegistered` once per pool id, with the oracle registered for that pool.
 - `FeeApplied` on every swap: pool, regime, and whether the feed is stale. The charged fee is the v4 `Swap` event's fee field. Whether the session is open is `describeClock`.
@@ -179,21 +181,23 @@ Before is commit `04cf68cc`. After is this tree. The plain pool did not change. 
 
 **Separate transactions.** Foundry 1.10's `vm.cool` marks a direct `SLOAD` cold and does not make the next external call cold, so it cannot measure this. `script/MeasureGas.s.sol` broadcasts each swap as its own Anvil transaction (chain id 31337 only). The router is the transaction target, so it starts warm. The PoolManager, hook, oracle, and tokens start cold. `gasUsed` is the receipt. Execution is `gasUsed` minus 21,000 and the calldata cost (4 per zero byte, 16 per non-zero byte).
 
+`vm.warp` does not set the timestamp of a broadcast block. A node started at the wall clock mines those swaps in November 2026, months after the June `updatedAt`, and the receipts are regime Stale (3). Start Anvil before the open. The script then calls `evm_setNextBlockTimestamp` once, for Wed 17 Jun 2026 09:30 America/New_York. Foundry sends that RPC before the transactions. Anvil mines the first one at that open and may pack later ones into a block a few seconds later, still inside the session. Steady state is the second swap of each pool. `FeeApplied` on those receipts is regime Open (0) and the `Swap` fee is 3000.
+
 ```bash
-anvil
+anvil --timestamp 1781702000
 forge script script/MeasureGas.s.sol --rpc-url anvil --broadcast
 ```
 
 | | gasUsed | Execution |
 | --- | ---: | ---: |
-| Mock hook, first transaction | 186,286 | 162,274 |
-| Mock hook, later transaction | 155,304 | 131,292 |
+| Mock hook, first transaction | 182,560 | 158,548 |
+| Mock hook, later transaction | 151,578 | 127,566 |
 | Static fee, first transaction | 143,466 | 119,670 |
 | Static fee, later transaction | 120,370 | 96,574 |
-| Chainlink, first transaction | 208,472 | 184,460 |
-| Chainlink, later transaction | 177,490 | 153,478 |
+| Chainlink, first transaction | 204,746 | 180,734 |
+| Chainlink, later transaction | 173,764 | 149,752 |
 
-On that meter the repeat overhead of the mock hook over the static pool is 34,934 of `gasUsed` (34,718 of execution), about 3,500 above the same-transaction repeat overhead. That is the cold hook storage. The Chainlink later transaction is 22,186 of `gasUsed` above the mock later transaction.
+On that meter the later mock hook is 31,208 of `gasUsed` above the later static pool (30,992 of execution). The Chainlink later transaction is 173,764 `gasUsed`: 22,186 above the mock later transaction and 53,394 above the static later transaction.
 
 Both forge figures include the test router. The hook runtime is 15,009 bytes (`forge inspect src/StockHoursHook.sol:StockHoursHook deployedBytecode`), under the 24 KB limit. It was 15,240 bytes at `04cf68cc`.
 
@@ -215,7 +219,9 @@ The tests cover regime transitions, both 2026 DST boundaries, the 2026 and 2027 
 
 `DeployBaseSepolia`, `ConfigurePool`, and `InitializePool` revert unless the chain id is 84532. They use the official Uniswap v4 PoolManager on Base Sepolia, `0x05E73354cFDd6745C338b50BcFDfA3Aa6fA03408`, from the Base Sepolia row of the Uniswap v4 deployments page: <https://developers.uniswap.org/docs/protocols/v4/deployments>. The address is hardcoded. There is no environment override. No key in this repo is funded, and these commands are not meant to be run until one is. Nothing here is broadcast by the tests.
 
-Register the pool with `ConfigurePool` before `InitializePool`. Initialize reverts with `PoolNotRegistered` otherwise, and it reverts unless the caller is the hook owner.
+Register the pool with `ConfigurePool` before `InitializePool`. Initialize reverts with `PoolNotRegistered` otherwise. Pool creation must call `PoolManager.initialize` directly from the owner key. `InitializePool` does that. A router or the PositionManager is `sender` inside `afterInitialize`, and that reverts `NotOwner`.
+
+`DeployBaseSepolia` constructs the hook owned by the broadcaster, calls `setDefaults` from that key, then calls `transferOwnership` only when `HOOK_OWNER` is a different address. That address must call `acceptOwnership` before it can configure or initialize a pool. Passing `HOOK_OWNER` as the constructor owner reverts `NotOwner` on `setDefaults`. The CREATE2 address is mined with the constructor owner, which is the broadcaster.
 
 Copy `.env.example` to `.env`.
 
@@ -223,7 +229,7 @@ Copy `.env.example` to `.env`.
 | --- | --- |
 | `PRIVATE_KEY` | Base Sepolia deploy, configure, initialize. A testnet key only. |
 | `BASE_SEPOLIA_RPC_URL` | `forge script --rpc-url base_sepolia`. Default `https://sepolia.base.org`. |
-| `HOOK_OWNER` | Optional. Defaults to the key's address. |
+| `HOOK_OWNER` | Optional. Defaults to the key's address, which stays the owner. A different address is only the pending owner until it calls `acceptOwnership`. |
 | `ORACLE_ADDRESS` | Optional. An `IPriceOracle`. If unset, the Base Sepolia script deploys `MockPriceOracle`. The mock starts empty, so a registered pool uses the stale fee until the script or the owner pushes an update. |
 | `HOOK`, `CURRENCY0`, `CURRENCY1` | Configure and initialize. Currencies must already be sorted (`currency0 < currency1`). |
 | `TICK_SPACING`, `SQRT_PRICE_X96` | Optional. Default spacing 60, price 1:1. |

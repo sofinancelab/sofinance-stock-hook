@@ -14,6 +14,9 @@ import {DeployGuard} from "./DeployGuard.sol";
 /// @dev Chain id must be 84532. PoolManager is the official Base Sepolia deployment and is not overridable.
 ///      Source: https://developers.uniswap.org/docs/protocols/v4/deployments
 ///      Reverts with `PoolNotRegistered` unless `ConfigurePool` already registered this pool.
+///      `PRIVATE_KEY` must be the hook owner. This script calls `PoolManager.initialize` from that
+///      key. A router or the PositionManager is `sender` inside `afterInitialize`, and that reverts
+///      `NotOwner`.
 ///
 ///      Env: PRIVATE_KEY, HOOK, CURRENCY0, CURRENCY1.
 ///      Optional: TICK_SPACING (60), SQRT_PRICE_X96 (1:1).

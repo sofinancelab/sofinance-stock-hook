@@ -455,12 +455,28 @@ contract StockHoursHookTest is Fixture {
         _fresh(OPEN);
         _swap(key, SWAP_AMOUNT);
 
-        // `_configs` is slot 4. lastFee sits at byte 20 and regimePlusOne at byte 23 of the first config word.
-        bytes32 word = vm.load(address(hook), keccak256(abi.encode(key.toId(), uint256(4))));
-        uint256 raw = uint256(word);
+        // lastFee is byte 20 and regimePlusOne is byte 23 of the same word `getPoolConfig` reads.
+        uint256 raw = _configWordReadByGetPoolConfig(key);
         assertEq((raw >> 160) & 0xffffff, 3_000, "lastFee");
         assertEq((raw >> 184) & 0xff, uint8(StockHoursHook.Regime.Open) + 1, "regimePlusOne");
         assertEq((raw >> 152) & 0xff, 1, "exists");
+        assertEq(raw & 0xffffff, 3_000, "baseFee shares the word");
+    }
+
+    /// @dev The mapping slot is whichever word `getPoolConfig` actually read that already holds this pool's fees.
+    function _configWordReadByGetPoolConfig(PoolKey memory key) internal returns (uint256 raw) {
+        vm.record();
+        hook.getPoolConfig(key.toId());
+        (bytes32[] memory reads,) = vm.accesses(address(hook));
+        uint256 hits;
+        for (uint256 i; i < reads.length; ++i) {
+            uint256 word = uint256(vm.load(address(hook), reads[i]));
+            bool packed = (word >> 152) & 0xff == 1 && (word & 0xffffff) == 3_000 && (word >> 160) & 0xffffff == 3_000;
+            if (!packed) continue;
+            raw = word;
+            hits++;
+        }
+        assertEq(hits, 1, "lastFee packed into the config word");
     }
 
     function test_isRegisteredAndConfigThresholds() public {

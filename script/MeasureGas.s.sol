@@ -24,9 +24,19 @@ import {DeployGuard} from "./DeployGuard.sol";
 ///      cold account and storage costs. This is the number `vm.cool` does not reproduce on Foundry 1.10.
 ///      Chain id must be 31337. Nothing here is a public-network deploy.
 ///
-///      Receipts land in `broadcast/MeasureGas.s.sol/31337/`. Execution gas is `gasUsed` minus the
-///      intrinsic cost of that transaction. The swap calldata is marked `mock-1`, `mock-2`, `plain-1`,
-///      `plain-2`, `link-1`, `link-2`.
+///      `vm.warp` does not change the timestamp of a broadcast transaction. Anvil also rejects
+///      `evm_setNextBlockTimestamp` when the target is behind the current head, so start the node
+///      before the open:
+///
+///        anvil --timestamp 1781702000
+///        forge script script/MeasureGas.s.sol --rpc-url anvil --broadcast
+///
+///      The script then pins the next block to Wed 17 Jun 2026 09:30 America/New_York. Foundry sends
+///      that RPC before the transactions. Anvil mines the first one at that open and may pack later
+///      ones into the same or a nearby block, still a few seconds after 09:30. The oracle `updatedAt`
+///      is that same open, so the swaps are regime Open. Receipts land in `broadcast/MeasureGas.s.sol/31337/`.
+///      The swap calldata is marked `mock-1`, `mock-2`, `plain-1`, `plain-2`, `link-1`, `link-2`.
+///      Steady state is the second swap of each pool. `FeeApplied` regime must be 0 (Open), not 3.
 contract MeasureGas is DeployGuard {
     using PoolIdLibrary for PoolKey;
     uint256 internal constant ANVIL_KEY = 0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80;
@@ -34,8 +44,6 @@ contract MeasureGas is DeployGuard {
     uint160 internal constant SQRT_PRICE_1_1 = 79_228_162_514_264_337_593_543_950_336;
     int256 internal constant SWAP_AMOUNT = -1e15;
     int256 internal constant LIQUIDITY = 1e20;
-
-    error QuotedFeeMismatch(uint24 fee);
 
     PoolManager internal manager;
     PoolSwapTest internal swapRouter;
@@ -47,7 +55,9 @@ contract MeasureGas is DeployGuard {
 
     function run() external {
         _requireAnvil();
-        vm.warp(OPEN);
+        // One pin. Foundry sends every `vm.rpc` before the broadcast transactions, so a pin before
+        // each swap does not stick. The first block is the open; later transactions stay a few seconds after it.
+        vm.rpc("evm_setNextBlockTimestamp", "[1781703000]");
 
         address deployer = vm.addr(ANVIL_KEY);
         uint64 nonce = vm.getNonce(deployer);
@@ -75,11 +85,8 @@ contract MeasureGas is DeployGuard {
         _chainlinkPool(deployer);
         _swaps();
         vm.stopBroadcast();
-
-        (StockHoursHook.Regime regime, uint24 fee) = hook.quoteFee(hookKey.toId());
-        if (fee != 3_000 || regime != StockHoursHook.Regime.Open) revert QuotedFeeMismatch(fee);
-        (, uint24 linkFee) = hook.quoteFee(linkKey.toId());
-        if (linkFee != 3_000) revert QuotedFeeMismatch(linkFee);
+        // `quoteFee` here would use the script fork's timestamp, not the broadcast blocks.
+        // Read `FeeApplied` on the receipts: regime 0 and fee 3000.
     }
 
     function _chainlinkPool(address deployer) internal {
