@@ -17,13 +17,13 @@ Fees are Uniswap units: hundredths of a bip. `3000` is 0.30%, `10000` is 1%, `10
 | Open | Regular session, feed newer than `staleAfter` | 0.30% (`3000`) |
 | Closed | Session closed, feed newer than `closedStaleThreshold` | 1% (`10000`) |
 | Stale | Session: feed older than that pool's `staleAfter`. Closed hours: feed older than `closedStaleThreshold`. Or the read failed | 3% (`30000`) |
-| Ramping | Optional. A linear blend between the closed fee and the base fee in a window around the bell | off (`0` seconds) |
+| Ramping | Optional, and only after the close. A linear blend from the base fee up to the closed fee | off (`0` seconds) |
 
 Staleness is split by session. During the regular session, a readable feed older than that pool's `staleAfter` charges the stale fee. While the session is closed, the pool charges the closed fee unless the feed is older than `closedStaleThreshold` (default four days, enough for a weekend plus a long holiday). Age equal to the threshold is still fresh. A failed read, an empty account, a non-positive price, a zero timestamp, a timestamp in the future, a Chainlink sequencer that is down or still inside its grace period, or a Pyth confidence interval that is too wide is always the stale fee, in either session.
 
 Monday 09:30 is a regular session, so Friday's close (about 65 hours old) charges the stale fee at the open. Saturday and Sunday with that same print charge the closed fee, because 65 hours is inside four days.
 
-An optional ramp (owner-set, default off, max 30 minutes) blends the fee across the open and the close. It does not run on weekends or full holidays. The closed-hours staleness window applies during a ramp. A failed oracle read is still the stale fee during a ramp.
+An optional ramp (owner-set, default off, max 30 minutes) runs only after the close. It blends the base fee up toward the closed fee over that window. It does not run before the open. Before the open the oracle is still the prior close, and a lower fee would make that trade cheaper. It does not run on weekends or full holidays. The closed-hours staleness window applies during a ramp. A failed oracle read is still the stale fee during a ramp.
 
 Every fee, both staleness thresholds, the ramp, and the oracle are set per pool by the hook owner. `staleAfter` is per pool so it can match that pool's feed. Bounds:
 
@@ -32,7 +32,7 @@ Every fee, both staleness thresholds, the ramp, and the oracle are set per pool 
 - `closedStaleThreshold` from `staleAfter` through 14 days
 - ramp from 0 to 30 minutes
 
-The owner registers a pool with `configurePool` before `initialize`. `afterInitialize` reverts for any pool that was not registered. `setDefaults` only publishes a template. It is not copied onto a pool, and an unregistered id does not read `defaultOracle`. That id quotes the 10% ceiling and the stale regime, so a missing registration cannot quote a zero fee. Changing the template does not rewrite a pool that already has a config.
+The owner registers a pool with `configurePool` before `initialize`. `afterInitialize` reverts unless the caller is the hook owner and the pool was already registered, so a registered pool cannot be initialized at someone else's starting price. `setDefaults` only publishes a template. It is not copied onto a pool, and an unregistered id does not read `defaultOracle`. That id quotes the 10% ceiling and the stale regime, so a missing registration cannot quote a zero fee. Changing the template does not rewrite a pool that already has a config.
 
 ## Market hours
 
@@ -44,7 +44,7 @@ The owner registers a pool with `configurePool` before `initialize`. `afterIniti
 - US daylight saving time, in force since 2007: the second Sunday in March at 02:00 local, through the first Sunday in November at 02:00 local. The offset is UTC−5 in standard time and UTC−4 in daylight time.
 - Timestamps before 5 hours after the unix epoch, or after 9999-12-31, are treated as a closed Sunday. The swap does not revert.
 
-The constructor seeds the NYSE holiday calendar for 2026 and 2027 only (23 entries: full closes and the three early closes). A later date is a normal trading day unless the owner sets it. Weekends are still closed. The owner can replace any date with `setHoliday` / `setHolidays`, and can restore the seed with `seedDefaultCalendar`. Day kinds are `0` normal, `1` closed, `2` early close. An early-close day ends at 13:00 exclusive.
+The holiday seed covers 2026 and 2027 only. It stops at the end of 2027 (23 entries: full closes and the three early closes). There is no seed for 2028 or any later year. A date after 2027 is a normal trading day unless the owner sets it. Weekends are still closed. The owner can replace any date with `setHoliday` / `setHolidays`, and can restore the seed with `seedDefaultCalendar`. Day kinds are `0` normal, `1` closed, `2` early close. An early-close day ends at 13:00 exclusive.
 
 `staleAfter` is only the regular-session window, and it is chosen per feed. Raising it above about 65 hours would charge the base fee at Monday's open against Friday's close. `closedStaleThreshold` does not affect that open. It only decides when a closed session stops charging the closed fee and starts charging the stale fee.
 
@@ -65,7 +65,7 @@ The hook reads `IPriceOracle.latestObservation()`, which returns a price and a t
 - `ChainlinkOracleAdapter` wraps AggregatorV3 `latestRoundData` and the L2 sequencer uptime feed. A non-positive answer, a zero timestamp, an incomplete round, or a reverting feed becomes `(0, 0)`. Sequencer answer `0` is up and `1` is down. Down, or a restart still inside the adapter's grace period (the second where elapsed time equals the grace period is still inside it), also becomes `(0, 0)`. The adapter stores that feed's heartbeat so the pool's `staleAfter` can be set from it.
 - `PythOracleAdapter` wraps `getPriceUnsafe` for one price id, so an old publish time is returned instead of reverting. The hook applies the age threshold. The price returned to the hook is `price * 10^expo`, rounded toward zero. A negative exponent is applied by division. A confidence interval wider than the adapter's `maxConfBps` (basis points of `conf / price`; equality is still accepted) becomes `(0, 0)`.
 
-`MockPriceOracle` is for tests and for a Base Sepolia deploy that does not have a live feed yet. It is not a price source. A mock that starts empty makes every swap use the stale fee until someone writes an observation.
+`MockPriceOracle` is for tests and for a Base Sepolia deploy that does not have a live feed yet. It is not a price source. The deployer is its owner. `set`, `setRevert`, and `setBurnGas` revert for anyone else. A mock that starts empty makes every swap use the stale fee until the owner writes an observation.
 
 The hook staticcalls the oracle with a 150,000 gas stipend and checks the return length. A revert, an out-of-gas feed, an empty account, a non-positive price, a zero timestamp, or a timestamp in the future all become the stale regime. The swap still clears.
 
@@ -84,7 +84,7 @@ swap
 
 Callbacks, and only these two:
 
-- `afterInitialize` reverts unless the owner already registered that pool with `configurePool`, and rejects a static-fee pool. It does not copy `defaultOracle`.
+- `afterInitialize` reverts unless `sender` is the hook owner and the owner already registered that pool with `configurePool`, and it rejects a static-fee pool. It does not copy `defaultOracle`.
 - `beforeSwap` returns the fee override for that swap. The delta is zero. The hook does not take a fee of its own. The trading fee is the pool's LP fee, so LPs collect it through the normal Uniswap fee accounting.
 
 The address is mined so the lowest 14 bits are `AFTER_INITIALIZE | BEFORE_SWAP` (`0x1080`). `beforeSwap` does not return a delta, so that flag is not set. `PoolKey.fee` must be `LPFeeLibrary.DYNAMIC_FEE_FLAG` (`0x800000`). The override flag is `0x400000`.
@@ -96,7 +96,8 @@ View functions, for a UI or an off-chain adapter:
 - `isRegistered(poolId)` is true after `configurePool` has registered that id.
 - `getPoolConfig(poolId)` returns the pool config. `staleAfter` is the per-feed open-session staleness threshold, set from that feed's heartbeat. `closedStaleThreshold` is the closed-hours age cap.
 - `quoteFee(poolId)` returns the regime and the fee at `block.timestamp`.
-- `getStatus(poolId)` and `getStatusAt(poolId, asOf)` return the regime, the fee, whether the session is open, whether the feed is stale, the New York date, and the oracle observation.
+- `getStatus(poolId)` returns the regime, the fee, whether the session is open, whether the feed is stale, the New York date, and the oracle observation.
+- `getStatusAt(poolId, timestamp)` uses `timestamp` for the clock and for the age of the feed. The oracle observation is the current one. A past timestamp does not replay a historical price. Age is `timestamp - updatedAt` when the observation is not after `timestamp`, and the maximum otherwise.
 - `describeClock(timestamp)` returns the exchange clock with no ramp applied.
 
 `PoolRegistered` is emitted once, when the owner registers a pool id. Later edits emit `PoolConfigured` and do not emit `PoolRegistered` again.
@@ -138,7 +139,7 @@ interface IStockHoursHook {
 Events:
 
 - `PoolRegistered` once per pool id, with the oracle registered for that pool.
-- `FeeApplied` on every swap: pool, regime, fee, whether the market is open, whether the feed is stale, oracle timestamp.
+- `FeeApplied` on every swap: pool, regime, and whether the feed is stale. The charged fee is the v4 `Swap` event's fee field. Whether the session is open is `describeClock`.
 - `RegimeChanged` when the regime changes. The first observation reports previous regime `255`.
 - `PoolInitialized`, `PoolConfigured`, `DefaultsUpdated`, `HolidaySet`, and the two ownership events.
 
@@ -146,23 +147,55 @@ Ownership is a two-step transfer. There is no renounce. Every owner setter emits
 
 ## Gas
 
-`test_snapshot_swapGas_hookVsPlain` meters one swap through `PoolSwapTest.swap` (`PoolManager.unlock` → `PoolManager.swap`). Setup is outside the metered region. Same liquidity, same 1:1 price, same exact-in size. The hook pool is in the open regime at 0.30%. The comparison pool is a static 0.30% pool with no hook. Protocol fee is zero. The oracle is the mock, and the ramp is off. The per-swap figures are locked in the test and written to `snapshots/SwapTest.json`. `.gas-snapshot` is the metered total of that test (all four swaps), not a single swap.
+Two meters. They are not subtracted from each other.
+
+**Same transaction.** `test_snapshot_swapGas_hookVsPlain` meters `PoolSwapTest.swap` with `vm.lastCallGas`. Setup is outside the metered region, in the same transaction, so the PoolManager, the hook, and the tokens are already warm. The repeat swap is warmer still. That is the optimistic number. Same liquidity, same 1:1 price, same exact-in size. Open regime, 0.30%, mock oracle, ramp off. The comparison pool is a static 0.30% pool with no hook. Protocol fee is zero. Pins are the optimized build. `forge coverage` turns the optimizer off, so those asserts are skipped and `snapshots/SwapTest.json` is not overwritten. `.gas-snapshot` is the metered total of that test, not one swap.
 
 ```bash
 forge test --match-test test_snapshot_swapGas_hookVsPlain --gas-report
 forge snapshot --match-test test_snapshot_swapGas_hookVsPlain --snap .gas-snapshot
 ```
 
-| | Gas |
-| --- | ---: |
-| Hook, warm swap | 164,173 |
-| Static fee, warm swap | 120,111 |
-| Warm overhead | 44,062 |
-| Hook, first swap (writes regime and fee) | 212,275 |
-| Static fee, first swap | 143,207 |
-| Cold overhead | 69,068 |
+Before is commit `04cf68cc`. After is this tree. The plain pool did not change. The hook path dropped the extra runtime slot, the wide `FeeApplied` event, the `oracle.code.length` check, and the March/November DST work on an ordinary session.
 
-Both sides include the test router. A live Chainlink or Pyth staticcall costs more than the mock and was not measured on a fork. The hook runtime is 15,240 bytes, under the 24 KB limit.
+| | Before, same tx | After, same tx | Saved |
+| --- | ---: | ---: | ---: |
+| Hook, first swap (writes regime and fee) | 212,275 | 182,295 | 29,980 |
+| Static fee, first swap | 143,207 | 143,207 | 0 |
+| First-swap overhead | 69,068 | 39,088 | 29,980 |
+| Hook, repeat swap | 164,173 | 151,313 | 12,860 |
+| Static fee, repeat swap | 120,111 | 120,111 | 0 |
+| Repeat overhead | 44,062 | 31,202 | 12,860 |
+
+`updateDynamicLPFee` runs only when the quoted fee changed. That was already the case. It still runs on the first swap, on a regime change, on a post-close ramp step, and on the first swap after the owner edits the fee of the current regime.
+
+**Chainlink adapter, same transaction.** `test_snapshot_swapGas_chainlink` is the same meter with `ChainlinkOracleAdapter`: sequencer up, past the grace period, fresh equity print, open regime at 0.30%. The first swap writes the stored fee.
+
+| | After, same tx |
+| --- | ---: |
+| Chainlink, first swap | 204,493 |
+| Chainlink, repeat swap | 173,511 |
+| Repeat overhead vs the mock hook | 22,198 |
+
+**Separate transactions.** Foundry 1.10's `vm.cool` marks a direct `SLOAD` cold and does not make the next external call cold, so it cannot measure this. `script/MeasureGas.s.sol` broadcasts each swap as its own Anvil transaction (chain id 31337 only). The router is the transaction target, so it starts warm. The PoolManager, hook, oracle, and tokens start cold. `gasUsed` is the receipt. Execution is `gasUsed` minus 21,000 and the calldata cost (4 per zero byte, 16 per non-zero byte).
+
+```bash
+anvil
+forge script script/MeasureGas.s.sol --rpc-url anvil --broadcast
+```
+
+| | gasUsed | Execution |
+| --- | ---: | ---: |
+| Mock hook, first transaction | 186,286 | 162,274 |
+| Mock hook, later transaction | 155,304 | 131,292 |
+| Static fee, first transaction | 143,466 | 119,670 |
+| Static fee, later transaction | 120,370 | 96,574 |
+| Chainlink, first transaction | 208,472 | 184,460 |
+| Chainlink, later transaction | 177,490 | 153,478 |
+
+On that meter the repeat overhead of the mock hook over the static pool is 34,934 of `gasUsed` (34,718 of execution), about 3,500 above the same-transaction repeat overhead. That is the cold hook storage. The Chainlink later transaction is 22,186 of `gasUsed` above the mock later transaction.
+
+Both forge figures include the test router. The hook runtime is 15,009 bytes (`forge inspect src/StockHoursHook.sol:StockHoursHook deployedBytecode`), under the 24 KB limit. It was 15,240 bytes at `04cf68cc`.
 
 ## Tests
 
@@ -182,7 +215,7 @@ The tests cover regime transitions, both 2026 DST boundaries, the 2026 and 2027 
 
 `DeployBaseSepolia`, `ConfigurePool`, and `InitializePool` revert unless the chain id is 84532. They use the official Uniswap v4 PoolManager on Base Sepolia, `0x05E73354cFDd6745C338b50BcFDfA3Aa6fA03408`, from the Base Sepolia row of the Uniswap v4 deployments page: <https://developers.uniswap.org/docs/protocols/v4/deployments>. The address is hardcoded. There is no environment override. No key in this repo is funded, and these commands are not meant to be run until one is. Nothing here is broadcast by the tests.
 
-Register the pool with `ConfigurePool` before `InitializePool`. Initialize reverts with `PoolNotRegistered` otherwise.
+Register the pool with `ConfigurePool` before `InitializePool`. Initialize reverts with `PoolNotRegistered` otherwise, and it reverts unless the caller is the hook owner.
 
 Copy `.env.example` to `.env`.
 
@@ -211,7 +244,9 @@ forge script script/ConfigurePool.s.sol --rpc-url base_sepolia --broadcast
 forge script script/InitializePool.s.sol --rpc-url base_sepolia --broadcast
 ```
 
-`InitializePool` does not add liquidity. The hook address depends on the deployer, the PoolManager, and the owner, because those are constructor arguments to the CREATE2 salt. Mine and deploy from the same key.
+`InitializePool` does not add liquidity. The hook is mined and deployed through the deterministic CREATE2 factory `0x4e59b44847b379578588920cA78FbF26c0B4956C`, which is what `forge script --broadcast` uses for a salted `new`. The broadcaster's address is not part of the hook address. The constructor arguments are the PoolManager and the owner. Mining against the broadcaster produces an address without the `0x1080` flags, and the constructor reverts `HookAddressNotValid`.
+
+The tests do not broadcast to a public network. `test_factoryDeployHasHookFlags` deploys through that factory. `script/ci-anvil-deploy.sh` broadcasts `DeployAnvil` to a local Anvil node, and CI runs that script. `script/MeasureGas.s.sol` is the separate-transaction gas measurement, also local Anvil only.
 
 ## Two-minute demo
 
@@ -219,7 +254,7 @@ forge script script/InitializePool.s.sol --rpc-url base_sepolia --broadcast
 2. Run `forge test --match-test test_swap_chargesRegimeFee -vv` or `forge script script/Demo.s.sol --tc Demo -vv`.
 3. Point at the output. Each shot prints `pushed updatedAt` before the swap, so the open and closed shots are not left on an empty feed. Wednesday 17 June 2026 at 09:30, fresh feed: regime open, fee 3000. Thanksgiving, fresh print: regime closed, fee 10000. Saturday night, feed two hours old: still regime closed, fee 10000. The same Saturday with a five-day-old feed: regime stale, fee 30000. The same swap size, less out as the fee rises.
 4. Show the last line: the oracle reverts and the swap still clears, at the stale fee.
-5. Open `getStatus` and `FeeApplied` in the source. That is the read an agent or an MCP tool uses. No mainnet deploy in the demo.
+5. Open `getStatus` and `RegimeChanged` in the source. The charged fee is also on the v4 `Swap` event. That is the read an agent or an MCP tool uses. No mainnet deploy in the demo.
 
 ## Decisions still open
 

@@ -2,15 +2,17 @@
 pragma solidity 0.8.26;
 
 import {console2} from "forge-std/console2.sol";
-import {Vm} from "forge-std/Vm.sol";
+import {Vm, VmSafe} from "forge-std/Vm.sol";
 import {IPoolManager} from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
 import {BalanceDelta, BalanceDeltaLibrary} from "@uniswap/v4-core/src/types/BalanceDelta.sol";
 import {PoolKey} from "@uniswap/v4-core/src/types/PoolKey.sol";
 import {PoolIdLibrary} from "@uniswap/v4-core/src/types/PoolId.sol";
 import {StateLibrary} from "@uniswap/v4-core/src/libraries/StateLibrary.sol";
 
+import {ChainlinkOracleAdapter} from "../src/oracles/ChainlinkOracleAdapter.sol";
 import {StockHoursHook} from "../src/StockHoursHook.sol";
 import {Fixture} from "./Fixture.sol";
+import {MockAggregator} from "./mocks/FeedMocks.sol";
 
 /// @notice Fork-free swaps through PoolManager, including the trading fee each regime charges.
 contract SwapTest is Fixture {
@@ -72,7 +74,7 @@ contract SwapTest is Fixture {
 
     function test_swap_emitsRegimeChangeOnce() public {
         bytes32 regimeTopic = keccak256("RegimeChanged(bytes32,uint8,uint8,uint24)");
-        bytes32 feeTopic = keccak256("FeeApplied(bytes32,uint8,uint24,bool,bool,uint256)");
+        bytes32 feeTopic = keccak256("FeeApplied(bytes32,uint8,bool)");
 
         PoolKey memory key = _initHookPool();
         _fresh(OPEN);
@@ -129,11 +131,17 @@ contract SwapTest is Fixture {
     }
 
     /// @notice Gas of one swap through PoolManager, hook vs the same pool with no hook.
-    /// @dev Setup is not metered. Both pools charge 3000 (open session, fresh feed, ramp off).
-    ///      Each figure is `PoolSwapTest.swap` callee gas (`vm.lastCallGas`), the call that enters
-    ///      `PoolManager.unlock` and `PoolManager.swap`. Written to `snapshots/SwapTest.json`.
-    ///      The pins are for the optimized build. `forge coverage` turns the optimizer off, so this
-    ///      test does not hold under that command.
+    /// @dev Setup is not metered. Pools charge 3000 (open session, fresh feed, ramp off).
+    ///      Each figure is `PoolSwapTest.swap` callee gas (`vm.lastCallGas`). The repeat swap
+    ///      is inside this same transaction, so PoolManager storage stays warm. That number is
+    ///      optimistic. A later transaction pays cold account and storage costs; those figures
+    ///      are measured by `script/MeasureGas.s.sol` on Anvil, because Foundry 1.10's `vm.cool`
+    ///      does not make the next external call cold.
+    ///
+    ///      The Chainlink path is a second hook pool whose oracle is `ChainlinkOracleAdapter`
+    ///      (sequencer up, past the grace period, fresh equity print), still inside this transaction.
+    ///      Pins are the optimized build. `forge coverage` turns the optimizer off, so the exact
+    ///      asserts are skipped there and `snapshots/SwapTest.json` is left alone.
     function test_snapshot_swapGas_hookVsPlain() public {
         vm.pauseGasMetering();
         PoolKey memory hookKey = _initHookPool();
@@ -151,6 +159,18 @@ contract SwapTest is Fixture {
         _swap(plainKey, SWAP_AMOUNT);
         uint256 plainWarm = vm.lastCallGas().gasTotalUsed;
 
+        console2.log("same-tx hook first");
+        console2.log(hookCold);
+        console2.log("same-tx plain first");
+        console2.log(plainCold);
+        console2.log("same-tx hook repeat");
+        console2.log(hookWarm);
+        console2.log("same-tx plain repeat");
+        console2.log(plainWarm);
+
+        // Coverage disables the optimizer and would also overwrite snapshots/SwapTest.json.
+        if (vm.isContext(VmSafe.ForgeContext.Coverage)) return;
+
         vm.snapshotValue("coldSwapHook", hookCold);
         vm.snapshotValue("coldSwapPlain", plainCold);
         vm.snapshotValue("warmSwapHook", hookWarm);
@@ -158,12 +178,59 @@ contract SwapTest is Fixture {
         vm.snapshotValue("coldOverhead", hookCold - plainCold);
         vm.snapshotValue("warmOverhead", hookWarm - plainWarm);
 
-        assertEq(hookCold, 212_275);
+        assertEq(hookCold, 182_295);
         assertEq(plainCold, 143_207);
-        assertEq(hookWarm, 164_173);
+        assertEq(hookWarm, 151_313);
         assertEq(plainWarm, 120_111);
-        assertEq(hookWarm - plainWarm, 44_062);
-        assertEq(hookCold - plainCold, 69_068);
+        assertEq(hookWarm - plainWarm, 31_202);
+        assertEq(hookCold - plainCold, 39_088);
+    }
+
+    /// @notice Same-transaction Chainlink adapter path. Setup matches the mock snapshot: the first
+    ///         swap is the first swap of the test, so it writes the stored fee, and the second is warm.
+    function test_snapshot_swapGas_chainlink() public {
+        vm.pauseGasMetering();
+        vm.warp(OPEN);
+        PoolKey memory linkKey = _initChainlinkPool();
+        assertEq(_quote(linkKey), 3_000);
+        vm.resumeGasMetering();
+
+        _swap(linkKey, SWAP_AMOUNT);
+        uint256 linkFirst = vm.lastCallGas().gasTotalUsed;
+        _swap(linkKey, SWAP_AMOUNT);
+        uint256 linkWarm = vm.lastCallGas().gasTotalUsed;
+
+        console2.log("same-tx chainlink first");
+        console2.log(linkFirst);
+        console2.log("same-tx chainlink repeat");
+        console2.log(linkWarm);
+
+        if (vm.isContext(VmSafe.ForgeContext.Coverage)) return;
+
+        vm.snapshotValue("chainlinkFirst", linkFirst);
+        vm.snapshotValue("chainlinkWarm", linkWarm);
+        assertEq(linkFirst, 204_493);
+        assertEq(linkWarm, 173_511);
+    }
+
+    function _initChainlinkPool() internal returns (PoolKey memory key) {
+        MockAggregator feed = new MockAggregator();
+        MockAggregator sequencer = new MockAggregator();
+        sequencer.set(0, 1);
+        sequencer.setStartedAt(1);
+        ChainlinkOracleAdapter adapter =
+            new ChainlinkOracleAdapter(address(feed), address(sequencer), 1 hours, 24 hours);
+        feed.set(100e8, OPEN);
+        key = _hookKey(60);
+        hook.configurePool(key, 3_000, 10_000, 30_000, 24 hours + 15 minutes, 4 days, 0, address(adapter));
+        manager.initialize(key, SQRT_PRICE_1_1);
+        modifyRouter.modifyLiquidity(
+            key,
+            IPoolManager.ModifyLiquidityParams({
+                tickLower: -600, tickUpper: 600, liquidityDelta: LIQUIDITY, salt: bytes32(0)
+            }),
+            ""
+        );
     }
 
     function _quote(PoolKey memory key) private view returns (uint24 fee) {

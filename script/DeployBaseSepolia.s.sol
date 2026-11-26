@@ -29,7 +29,7 @@ contract DeployBaseSepolia is DeployGuard {
         address poolManager = BASE_SEPOLIA_POOL_MANAGER;
         address oracle = vm.envOr("ORACLE_ADDRESS", address(0));
 
-        (address predictedHook, bytes32 salt) = _mine(IPoolManager(poolManager), owner, deployer);
+        (address predictedHook, bytes32 salt) = _mine(IPoolManager(poolManager), owner);
 
         vm.startBroadcast(key);
         StockHoursHook hook = _deployMined(IPoolManager(poolManager), owner, salt, predictedHook);

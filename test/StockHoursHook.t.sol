@@ -11,6 +11,7 @@ import {PoolIdLibrary} from "@uniswap/v4-core/src/types/PoolId.sol";
 import {NyseHolidaySeed} from "../src/libraries/NyseHolidaySeed.sol";
 import {NyseTime} from "../src/libraries/NyseTime.sol";
 import {ChainlinkOracleAdapter} from "../src/oracles/ChainlinkOracleAdapter.sol";
+import {MockPriceOracle} from "../src/oracles/MockPriceOracle.sol";
 import {StockHoursHook} from "../src/StockHoursHook.sol";
 import {Fixture} from "./Fixture.sol";
 import {MockAggregator} from "./mocks/FeedMocks.sol";
@@ -226,9 +227,9 @@ contract StockHoursHookTest is Fixture {
         uint256 pre = OPEN - 300;
         _fresh(pre);
         StockHoursHook.Status memory status = hook.getStatus(key.toId());
-        assertTrue(status.inRamp);
-        assertEq(uint8(status.regime), uint8(StockHoursHook.Regime.Ramping));
-        assertEq(status.fee, 6_500);
+        assertFalse(status.inRamp);
+        assertEq(uint8(status.regime), uint8(StockHoursHook.Regime.Closed));
+        assertEq(status.fee, 10_000);
 
         _fresh(OPEN);
         assertEq(hook.getStatus(key.toId()).fee, 3_000);
@@ -242,18 +243,18 @@ contract StockHoursHookTest is Fixture {
         _fresh(CLOSE + 600);
         assertEq(hook.getStatus(key.toId()).fee, 10_000);
 
-        // Two hours is inside closedStaleThreshold, so the pre-open ramp still blends.
+        // Before the open, two hours is inside closedStaleThreshold, so the fee stays the closed fee.
         vm.warp(pre);
         oracle.set(100e8, pre - 2 hours);
         status = hook.getStatus(key.toId());
-        assertTrue(status.inRamp);
-        assertEq(uint8(status.regime), uint8(StockHoursHook.Regime.Ramping));
-        assertEq(status.fee, 6_500);
+        assertFalse(status.inRamp);
+        assertEq(uint8(status.regime), uint8(StockHoursHook.Regime.Closed));
+        assertEq(status.fee, 10_000);
 
-        // A feed older than the closed-hours window, or a failed read, is stale even during the ramp.
+        // A feed older than the closed-hours window, or a failed read, is stale. The pre-open window is not a ramp.
         oracle.set(100e8, pre - 4 days - 1);
         status = hook.getStatus(key.toId());
-        assertTrue(status.inRamp);
+        assertFalse(status.inRamp);
         assertEq(uint8(status.regime), uint8(StockHoursHook.Regime.Stale));
         assertEq(status.fee, 30_000);
 
@@ -407,6 +408,59 @@ contract StockHoursHookTest is Fixture {
         assertFalse(status.oracleOk);
         assertEq(status.oraclePrice, 0);
         assertEq(hook.getPoolConfig(later.toId()).oracle, address(0));
+    }
+
+    function test_initializeSenderMustBeOwner() public {
+        PoolKey memory key = _hookKey(60);
+        hook.configurePool(key, 3_000, 10_000, 30_000, 1 hours, 4 days, 0, address(oracle));
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                CustomRevert.WrappedError.selector,
+                address(hook),
+                IHooks.afterInitialize.selector,
+                abi.encodeWithSelector(StockHoursHook.NotOwner.selector),
+                abi.encodeWithSelector(Hooks.HookCallFailed.selector)
+            )
+        );
+        vm.prank(address(0xBEEF));
+        manager.initialize(key, SQRT_PRICE_1_1);
+    }
+
+    function test_getStatusAtUsesTheCurrentOracleObservation() public {
+        PoolKey memory key = _hookKey(60);
+        hook.configurePool(key, 3_000, 10_000, 30_000, 1 hours, 4 days, 0, address(oracle));
+        _fresh(OPEN);
+        StockHoursHook.Status memory past = hook.getStatusAt(key.toId(), OPEN - 1 days);
+        assertEq(past.oracleUpdatedAt, OPEN);
+        assertEq(past.oracleAge, type(uint256).max);
+        assertEq(uint8(past.regime), uint8(StockHoursHook.Regime.Stale));
+    }
+
+    function test_mockOracleSettersAreOwnerOnly() public {
+        vm.expectRevert(MockPriceOracle.NotOwner.selector);
+        vm.prank(address(0xBEEF));
+        oracle.set(1, 1);
+
+        vm.expectRevert(MockPriceOracle.NotOwner.selector);
+        vm.prank(address(0xBEEF));
+        oracle.setRevert(true);
+
+        vm.expectRevert(MockPriceOracle.NotOwner.selector);
+        vm.prank(address(0xBEEF));
+        oracle.setBurnGas(true);
+    }
+
+    function test_lastFeePackedIntoConfigSlot() public {
+        PoolKey memory key = _initHookPool();
+        _fresh(OPEN);
+        _swap(key, SWAP_AMOUNT);
+
+        // `_configs` is slot 4. lastFee sits at byte 20 and regimePlusOne at byte 23 of the first config word.
+        bytes32 word = vm.load(address(hook), keccak256(abi.encode(key.toId(), uint256(4))));
+        uint256 raw = uint256(word);
+        assertEq((raw >> 160) & 0xffffff, 3_000, "lastFee");
+        assertEq((raw >> 184) & 0xff, uint8(StockHoursHook.Regime.Open) + 1, "regimePlusOne");
+        assertEq((raw >> 152) & 0xff, 1, "exists");
     }
 
     function test_isRegisteredAndConfigThresholds() public {

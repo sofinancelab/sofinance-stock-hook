@@ -30,6 +30,7 @@ library NyseTime {
     struct Session {
         bool tradingDay;
         bool marketOpen;
+        /// @dev Always false. A ramp before the open would lower the fee while the print is still the prior close.
         bool inPreOpenRamp;
         bool inPostCloseRamp;
         bool earlyClose;
@@ -38,6 +39,9 @@ library NyseTime {
     }
 
     /// @notice Convert a unix timestamp to America/New_York civil fields.
+    /// @dev DST is decided from the UTC month. January, February, and December are standard time.
+    ///      April through October are daylight time. Only March and November run the Sunday search.
+    ///      The civil date is converted once, and again only when the UTC offset crosses midnight.
     function toNewYork(uint256 timestamp) internal pure returns (NyStamp memory ny) {
         if (timestamp < 5 hours || timestamp > MAX_SUPPORTED_TIMESTAMP) {
             ny.weekday = 0;
@@ -45,20 +49,22 @@ library NyseTime {
             return ny;
         }
 
-        bool dst = isDst(timestamp);
+        uint256 utcDays = timestamp / 1 days;
+        (uint256 year, uint256 month, uint256 day) = _civilFromDays(utcDays);
+        bool dst = _dstFromUtcMonth(timestamp, year, month);
         uint256 local = timestamp - (dst ? 4 hours : 5 hours);
-        uint256 daysSinceEpoch = local / 1 days;
-        (uint256 year, uint256 month, uint256 day) = _civilFromDays(daysSinceEpoch);
+        uint256 localDays = local / 1 days;
+        if (localDays != utcDays) (year, month, day) = _civilFromDays(localDays);
 
         ny.yyyymmdd = uint32(year * 10_000 + month * 100 + day);
-        ny.weekday = uint8((daysSinceEpoch + 4) % 7);
+        ny.weekday = uint8((localDays + 4) % 7);
         ny.secondsSinceMidnight = uint32(local % 1 days);
         ny.isDst = dst;
     }
 
     /// @notice Regular-session status for an already converted New York stamp.
     /// @param dayKind `DAY_NORMAL`, `DAY_CLOSED`, or `DAY_EARLY`. Any other value is treated as closed.
-    /// @param rampSeconds Width of the optional linear ramp. Zero disables it.
+    /// @param rampSeconds Width of the optional post-close linear ramp. Zero disables it. There is no pre-open ramp.
     function assess(NyStamp memory ny, uint8 dayKind, uint256 rampSeconds)
         internal
         pure
@@ -82,10 +88,7 @@ library NyseTime {
             session.marketOpen = true;
             return session;
         }
-        if (rampSeconds != 0 && sod < OPEN_SECONDS && OPEN_SECONDS - sod <= rampSeconds) {
-            session.inPreOpenRamp = true;
-            return session;
-        }
+        // Before the open the print is still the prior close. The ramp does not run there.
         if (rampSeconds != 0 && sod >= closeAt && sod - closeAt < rampSeconds) {
             session.inPostCloseRamp = true;
         }
@@ -93,10 +96,17 @@ library NyseTime {
 
     /// @notice True when `timestamp` falls in US daylight saving time.
     function isDst(uint256 timestamp) internal pure returns (bool) {
-        (uint256 year,,) = _civilFromDays(timestamp / 1 days);
-        uint256 startUtc = _dstStartUtc(year);
-        uint256 endUtc = _dstEndUtc(year);
-        return timestamp >= startUtc && timestamp < endUtc;
+        if (timestamp > MAX_SUPPORTED_TIMESTAMP) return false;
+        (uint256 year, uint256 month,) = _civilFromDays(timestamp / 1 days);
+        return _dstFromUtcMonth(timestamp, year, month);
+    }
+
+    /// @dev `month` is the UTC month. The Sunday boundaries are computed only in March and November.
+    function _dstFromUtcMonth(uint256 timestamp, uint256 year, uint256 month) private pure returns (bool) {
+        if (month < 3 || month == 12) return false;
+        if (month > 3 && month < 11) return true;
+        if (month == 3) return timestamp >= _dstStartUtc(year);
+        return timestamp < _dstEndUtc(year);
     }
 
     function _dstStartUtc(uint256 year) private pure returns (uint256) {

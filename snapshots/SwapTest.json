@@ -1,8 +1,10 @@
 {
-  "coldOverhead": "69068",
-  "coldSwapHook": "212275",
+  "chainlinkFirst": "204493",
+  "chainlinkWarm": "173511",
+  "coldOverhead": "39088",
+  "coldSwapHook": "182295",
   "coldSwapPlain": "143207",
-  "warmOverhead": "44062",
-  "warmSwapHook": "164173",
+  "warmOverhead": "31202",
+  "warmSwapHook": "151313",
   "warmSwapPlain": "120111"
 }

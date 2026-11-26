@@ -42,9 +42,11 @@ contract PythOracleAdapter is IPriceOracle {
         int32 expo;
         uint256 published;
         assembly ("memory-safe") {
-            raw := mload(add(data, 32))
-            conf := mload(add(data, 64))
-            expo := mload(add(data, 96))
+            // Sign-extend the signed words and mask `conf`. Dirty high bits must not change the scale.
+            // `published` is a full ABI word.
+            raw := signextend(7, mload(add(data, 32)))
+            conf := and(mload(add(data, 64)), 0xffffffffffffffff)
+            expo := signextend(3, mload(add(data, 96)))
             published := mload(add(data, 128))
         }
         if (raw <= 0 || published == 0 || expo < MIN_EXPO || expo > MAX_EXPO) return (0, 0);

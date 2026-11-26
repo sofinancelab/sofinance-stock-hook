@@ -52,10 +52,12 @@ contract ChainlinkOracleAdapter is IPriceOracle {
         uint256 updated;
         uint80 answeredInRound;
         assembly ("memory-safe") {
-            roundId := mload(add(data, 32))
+            // uint80 words are masked. A dirty high bit must not fail the round check.
+            // `answer` and `updated` are full ABI words.
+            roundId := and(mload(add(data, 32)), 0xffffffffffffffffffff)
             answer := mload(add(data, 64))
             updated := mload(add(data, 128))
-            answeredInRound := mload(add(data, 160))
+            answeredInRound := and(mload(add(data, 160)), 0xffffffffffffffffffff)
         }
         if (answer <= 0 || updated == 0 || answeredInRound < roundId) return (0, 0);
         return (answer, updated);
@@ -70,6 +72,7 @@ contract ChainlinkOracleAdapter is IPriceOracle {
         int256 answer;
         uint256 startedAt;
         assembly ("memory-safe") {
+            // Both words are full ABI width. `answer` is int256 (0 up, 1 down).
             answer := mload(add(data, 64))
             startedAt := mload(add(data, 96))
         }

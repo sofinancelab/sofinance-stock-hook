@@ -95,9 +95,10 @@ contract NyseTimeTest is Test {
 
     function test_rampWindows() public view {
         uint16 ramp = 600;
-        // 09:25 on a normal Wednesday: 300 seconds before the bell, inside a 600 second ramp.
+        // 09:25 on a normal Wednesday. The ramp does not run before the open: the print is still the prior close.
         NyseTime.Session memory pre = clock.assess(1_781_702_700, NyseTime.DAY_NORMAL, ramp);
-        assertTrue(pre.inPreOpenRamp);
+        assertFalse(pre.inPreOpenRamp);
+        assertFalse(pre.inPostCloseRamp);
         assertFalse(pre.marketOpen);
 
         NyseTime.Session memory atOpen = clock.assess(1_781_703_000, NyseTime.DAY_NORMAL, ramp);

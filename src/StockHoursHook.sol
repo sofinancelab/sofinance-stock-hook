@@ -59,6 +59,22 @@ contract StockHoursHook is BaseHook {
         address oracle;
     }
 
+    /// @dev Slot 0 holds the fee template plus the last quoted fee and regime. Those two used to sit in
+    ///      their own mapping. `regimePlusOne` is 0 until the first swap, then `regime + 1`.
+    ///      `getPoolConfig` does not return `lastFee` or `regimePlusOne`.
+    struct PoolStorage {
+        uint24 baseFee;
+        uint24 closedFee;
+        uint24 staleFee;
+        uint16 rampSeconds;
+        uint32 staleAfter;
+        uint32 closedStaleThreshold;
+        bool exists;
+        uint24 lastFee;
+        uint8 regimePlusOne;
+        address oracle;
+    }
+
     /// @notice Clock plus the fee a swap at `asOf` would be charged. Built for indexers and a later MCP tool.
     struct Status {
         Regime regime;
@@ -82,11 +98,6 @@ contract StockHoursHook is BaseHook {
         uint32 closedStaleThreshold;
     }
 
-    struct Runtime {
-        uint24 lastFee;
-        uint8 regimePlusOne;
-    }
-
     /// @notice Published open-session fee template. Not applied to a pool. 0.30%.
     uint24 public defaultBaseFee = 3_000;
     /// @notice Published closed-session fee template. Not applied to a pool. 1%.
@@ -105,8 +116,7 @@ contract StockHoursHook is BaseHook {
     address public owner;
     address public pendingOwner;
 
-    mapping(PoolId id => PoolConfig config) internal _configs;
-    mapping(PoolId id => Runtime runtime) internal _runtime;
+    mapping(PoolId id => PoolStorage config) internal _configs;
     mapping(uint32 yyyymmdd => uint8 kind) public dayKindOf;
 
     event PoolInitialized(PoolId indexed poolId);
@@ -132,10 +142,9 @@ contract StockHoursHook is BaseHook {
         address oracle
     );
     event HolidaySet(uint32 indexed yyyymmdd, uint8 kind);
-    /// @notice Emitted on every swap. `regime` is the fee regime actually charged.
-    event FeeApplied(
-        PoolId indexed poolId, Regime regime, uint24 fee, bool marketOpen, bool feedStale, uint256 oracleUpdatedAt
-    );
+    /// @notice Emitted on every swap. The charged fee is the v4 `Swap` event's fee field.
+    ///         `marketOpen` is omitted: it is false for Closed and Ramping, and the clock is `describeClock`.
+    event FeeApplied(PoolId indexed poolId, uint8 regime, bool feedStale);
     /// @notice Emitted when the charged regime changes. `previousRegime == NO_REGIME` on the first observation.
     event RegimeChanged(PoolId indexed poolId, uint8 previousRegime, uint8 newRegime, uint24 fee);
     event OwnershipTransferStarted(address indexed previousOwner, address indexed newOwner);
@@ -203,7 +212,7 @@ contract StockHoursHook is BaseHook {
         pendingOwner = address(0);
     }
 
-    /// @notice Fees and oracle copied onto pools at initialization. Does not change pools that already exist.
+    /// @notice Publish the fee template. Does not register a pool, and is not copied on `initialize`.
     function setDefaults(
         uint24 baseFee,
         uint24 closedFee,
@@ -264,7 +273,15 @@ contract StockHoursHook is BaseHook {
     /// @return config `staleAfter` is the per-feed open-session staleness threshold (set from that feed's heartbeat).
     ///         `closedStaleThreshold` is the closed-hours age cap. `exists` is false until `configurePool`.
     function getPoolConfig(PoolId id) external view returns (PoolConfig memory config) {
-        return _configs[id];
+        PoolStorage storage stored = _configs[id];
+        config.baseFee = stored.baseFee;
+        config.closedFee = stored.closedFee;
+        config.staleFee = stored.staleFee;
+        config.rampSeconds = stored.rampSeconds;
+        config.staleAfter = stored.staleAfter;
+        config.closedStaleThreshold = stored.closedStaleThreshold;
+        config.exists = stored.exists;
+        config.oracle = stored.oracle;
     }
 
     /// @notice True once the owner has registered `id` with `configurePool`.
@@ -282,7 +299,9 @@ contract StockHoursHook is BaseHook {
         return _quote(id, block.timestamp);
     }
 
-    /// @notice Same as `getStatus`, evaluated at `timestamp` instead of the current block.
+    /// @notice Same clock and fee rules as `getStatus`, evaluated at `timestamp`.
+    /// @dev The oracle observation is the current one. A past `timestamp` does not replay a historical price.
+    ///      Age is `timestamp - updatedAt` when `updatedAt` is at or before `timestamp`, and the maximum otherwise.
     function getStatusAt(PoolId id, uint256 timestamp) external view returns (Status memory) {
         return _quote(id, timestamp);
     }
@@ -323,9 +342,11 @@ contract StockHoursHook is BaseHook {
 
     // ----------------------------------------------- Hooks -----------------------------------------------
 
-    /// @dev Reverts unless `configurePool` already registered this pool. The published defaults, including
-    ///      `defaultOracle`, are not copied onto an unregistered pool.
-    function _afterInitialize(address, PoolKey calldata key, uint160, int24) internal override returns (bytes4) {
+    /// @dev Reverts unless `sender` is the owner and `configurePool` already registered this pool.
+    ///      The published defaults, including `defaultOracle`, are not copied onto an unregistered pool.
+    ///      Anyone else initializing a registered pool could pick the starting price.
+    function _afterInitialize(address sender, PoolKey calldata key, uint160, int24) internal override returns (bytes4) {
+        if (sender != owner) revert NotOwner();
         if (!key.fee.isDynamicFee()) revert NotDynamicFeePool();
         PoolId id = key.toId();
         if (!_configs[id].exists) revert PoolNotRegistered();
@@ -341,7 +362,7 @@ contract StockHoursHook is BaseHook {
         PoolId id = key.toId();
         Status memory status = _quote(id, block.timestamp);
         _recordRuntime(id, key, status);
-        emit FeeApplied(id, status.regime, status.fee, status.marketOpen, status.feedStale, status.oracleUpdatedAt);
+        emit FeeApplied(id, uint8(status.regime), status.feedStale);
         return
             (
                 BaseHook.beforeSwap.selector,
@@ -353,7 +374,7 @@ contract StockHoursHook is BaseHook {
     // ---------------------------------------------- Internal ---------------------------------------------
 
     function _quote(PoolId id, uint256 asOf) internal view returns (Status memory status) {
-        PoolConfig memory cfg = _configs[id];
+        PoolStorage memory cfg = _configs[id];
         _fillClock(status, asOf, cfg.exists ? cfg.rampSeconds : 0);
 
         // An unregistered id does not fall back to `defaultOracle`.
@@ -380,12 +401,12 @@ contract StockHoursHook is BaseHook {
         status.tradingDay = session.tradingDay;
         status.earlyClose = session.earlyClose;
         status.marketOpen = session.marketOpen;
-        status.inRamp = session.inPreOpenRamp || session.inPostCloseRamp;
+        status.inRamp = session.inPostCloseRamp;
     }
 
     /// @dev A failed read is stale in every session. A readable feed uses `staleAfter` while the market is
     ///      open and `closedStaleThreshold` otherwise. Age equal to the threshold is still fresh.
-    function _selectFee(PoolConfig memory cfg, Status memory status, bool invalid)
+    function _selectFee(PoolStorage memory cfg, Status memory status, bool invalid)
         internal
         pure
         returns (Regime regime, uint24 fee, bool feedStale)
@@ -396,11 +417,7 @@ contract StockHoursHook is BaseHook {
         if (invalid || agedOut) return (Regime.Stale, cfg.staleFee, true);
 
         if (status.marketOpen) return (Regime.Open, cfg.baseFee, false);
-        if (status.inRamp && status.secondsSinceMidnight < status.sessionOpen) {
-            uint256 secondsUntilOpen = uint256(status.sessionOpen) - uint256(status.secondsSinceMidnight);
-            uint256 elapsed = uint256(cfg.rampSeconds) - secondsUntilOpen;
-            return (Regime.Ramping, _lerp(cfg.closedFee, cfg.baseFee, elapsed, cfg.rampSeconds), false);
-        }
+        // The ramp runs only after the close. Before the open the print is still the prior close.
         if (status.inRamp) {
             uint256 elapsed = uint256(status.secondsSinceMidnight) - uint256(status.sessionClose);
             return (Regime.Ramping, _lerp(cfg.baseFee, cfg.closedFee, elapsed, cfg.rampSeconds), false);
@@ -408,30 +425,28 @@ contract StockHoursHook is BaseHook {
         return (Regime.Closed, cfg.closedFee, false);
     }
 
+    /// @dev The override is what this swap charges. `updateDynamicLPFee` runs only when that fee changed:
+    ///      a regime change, a step of the post-close ramp, or the first swap after the owner edits the
+    ///      fee of the current regime. An unchanged fee does not call the manager.
     function _recordRuntime(PoolId id, PoolKey calldata key, Status memory status) internal {
-        Runtime memory runtime = _runtime[id];
+        PoolStorage storage stored = _configs[id];
         uint8 current = uint8(status.regime);
-        uint8 previous = runtime.regimePlusOne == 0 ? NO_REGIME : runtime.regimePlusOne - 1;
+        uint8 previous = stored.regimePlusOne == 0 ? NO_REGIME : stored.regimePlusOne - 1;
         bool regimeChanged = previous != current;
-        bool feeChanged = runtime.lastFee != status.fee;
+        bool feeChanged = stored.lastFee != status.fee;
 
-        if (feeChanged) {
-            // The returned override is what this swap charges. The stored fee is for readers of slot0.
-            poolManager.updateDynamicLPFee(key, status.fee);
-            runtime.lastFee = status.fee;
-        }
+        if (feeChanged) poolManager.updateDynamicLPFee(key, status.fee);
+        if (feeChanged) stored.lastFee = status.fee;
         if (regimeChanged) {
-            runtime.regimePlusOne = current + 1;
+            stored.regimePlusOne = current + 1;
             emit RegimeChanged(id, previous, current, status.fee);
         }
-        if (regimeChanged || feeChanged) _runtime[id] = runtime;
     }
 
     /// @dev A static call with a gas stipend. Short or failed return data is a stale feed.
     ///      `try/catch` is not used: a successful call that returns too few bytes reverts during ABI
     ///      decoding, and that revert is not catchable.
     function _readOracle(address oracle) internal view returns (int256 price, uint256 updatedAt, bool ok) {
-        if (oracle.code.length == 0) return (0, 0, false);
         (bool success, bytes memory data) =
             oracle.staticcall{gas: ORACLE_GAS_LIMIT}(abi.encodeCall(IPriceOracle.latestObservation, ()));
         if (!success || data.length < 64) return (0, 0, false);
@@ -458,7 +473,7 @@ contract StockHoursHook is BaseHook {
         uint16 rampSeconds,
         address oracle
     ) internal {
-        PoolConfig storage cfg = _configs[id];
+        PoolStorage storage cfg = _configs[id];
         if (!cfg.exists) emit PoolRegistered(id, oracle);
         cfg.baseFee = baseFee;
         cfg.closedFee = closedFee;

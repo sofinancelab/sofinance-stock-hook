@@ -3,12 +3,13 @@ pragma solidity 0.8.26;
 
 import {Script} from "forge-std/Script.sol";
 import {IPoolManager} from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
-import {HookMiner} from "@uniswap/v4-periphery/src/utils/HookMiner.sol";
 
-import {HookFlags} from "../src/libraries/HookFlags.sol";
 import {StockHoursHook} from "../src/StockHoursHook.sol";
+import {HookCreate2} from "./HookCreate2.sol";
 
-/// @notice Mining helpers. Public-network scripts call `_requireBaseSepolia` and use the address below.
+/// @notice Chain guards and the CREATE2 deploy used by the broadcast scripts.
+/// @dev Public-network scripts call `_requireBaseSepolia` and use the address below.
+///      The hook is mined and deployed through `HookCreate2.FACTORY`, not from the broadcaster.
 abstract contract DeployGuard is Script {
     uint256 internal constant CHAIN_ANVIL = 31_337;
     uint256 internal constant CHAIN_BASE_SEPOLIA = 84_532;
@@ -30,21 +31,15 @@ abstract contract DeployGuard is Script {
         if (block.chainid != CHAIN_ANVIL) revert UnsupportedChain(block.chainid);
     }
 
-    /// @dev `broadcaster` is the account that will send the CREATE2 transaction.
-    function _mine(IPoolManager manager, address owner, address broadcaster)
-        internal
-        view
-        returns (address predicted, bytes32 salt)
-    {
-        bytes memory args = abi.encode(manager, owner);
-        (predicted, salt) = HookMiner.find(broadcaster, HookFlags.mask(), type(StockHoursHook).creationCode, args);
+    /// @dev The deployer in the CREATE2 formula is the factory, not `msg.sender`.
+    function _mine(IPoolManager manager, address owner) internal view returns (address predicted, bytes32 salt) {
+        (predicted, salt) = HookCreate2.mine(manager, owner);
     }
 
     function _deployMined(IPoolManager manager, address owner, bytes32 salt, address predicted)
         internal
         returns (StockHoursHook hook)
     {
-        hook = new StockHoursHook{salt: salt}(manager, owner);
-        if (address(hook) != predicted) revert HookAddressMismatch(predicted, address(hook));
+        hook = HookCreate2.deploy(manager, owner, salt, predicted);
     }
 }

@@ -140,6 +140,26 @@ contract OracleAdaptersTest is Test {
         new PythOracleAdapter(address(pyth), id, 10_001);
     }
 
+    function test_chainlink_masksDirtyRoundWords() public {
+        DirtyRound feed = new DirtyRound();
+        MockAggregator up = new MockAggregator();
+        up.set(0, 1);
+        up.setStartedAt(1);
+        ChainlinkOracleAdapter adapter = new ChainlinkOracleAdapter(address(feed), address(up), GRACE, 24 hours);
+        vm.warp(GRACE + 2);
+        (int256 price, uint256 updatedAt) = adapter.latestObservation();
+        assertEq(price, 100e8);
+        assertEq(updatedAt, 1_700_000_000);
+    }
+
+    function test_pyth_masksDirtyPriceWords() public {
+        DirtyPyth pyth = new DirtyPyth();
+        PythOracleAdapter adapter = new PythOracleAdapter(address(pyth), keccak256("AAPL"), 50);
+        (int256 price, uint256 updatedAt) = adapter.latestObservation();
+        assertEq(price, 190);
+        assertEq(updatedAt, 1_700_000_000);
+    }
+
     function test_adapters_doNotRevertOnEmptyCode() public {
         ChainlinkOracleAdapter chainlink = new ChainlinkOracleAdapter(address(0xBEEF), address(0xCAFE), GRACE, 24 hours);
         (int256 price, uint256 updatedAt) = chainlink.latestObservation();
@@ -157,5 +177,32 @@ contract OracleAdaptersTest is Test {
         sequencer.set(0, 1);
         sequencer.setStartedAt(1);
         adapter = new ChainlinkOracleAdapter(address(feed), address(sequencer), GRACE, 24 hours);
+    }
+}
+
+/// @dev Returns a round whose uint80 words have dirty high bits. The low 80 bits of both ids are 1.
+contract DirtyRound {
+    fallback() external {
+        assembly ("memory-safe") {
+            mstore(0x00, or(1, shl(80, 0xffffffff)))
+            mstore(0x20, 10000000000)
+            mstore(0x40, 1)
+            mstore(0x60, 1700000000)
+            mstore(0x80, 1)
+            return(0x00, 0xa0)
+        }
+    }
+}
+
+/// @dev Price, confidence, and exponent words carry dirty bits above their ABI widths.
+contract DirtyPyth {
+    fallback() external {
+        assembly ("memory-safe") {
+            mstore(0x00, or(19000000000, shl(64, 1)))
+            mstore(0x20, or(1, shl(64, 1)))
+            mstore(0x40, or(and(sub(0, 8), 0xffffffff), shl(32, 1)))
+            mstore(0x60, 1700000000)
+            return(0x00, 0x80)
+        }
     }
 }

@@ -21,10 +21,11 @@ contract DeployAnvil is DeployGuard {
         address deployer = vm.addr(ANVIL_KEY);
         uint64 nonce = vm.getNonce(deployer);
         address predictedManager = vm.computeCreateAddress(deployer, nonce);
-        // MockPriceOracle is the second CREATE, so the hook's CREATE2 salt does not depend on it.
+        // MockPriceOracle is the second CREATE. The hook is a call to the CREATE2 factory,
+        // so its address does not depend on the broadcaster nonce.
         address predictedOracle = vm.computeCreateAddress(deployer, nonce + 1);
 
-        (address predictedHook, bytes32 salt) = _mine(IPoolManager(predictedManager), deployer, deployer);
+        (address predictedHook, bytes32 salt) = _mine(IPoolManager(predictedManager), deployer);
 
         vm.startBroadcast(ANVIL_KEY);
         PoolManager manager = new PoolManager(deployer);
