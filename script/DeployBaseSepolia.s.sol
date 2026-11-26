@@ -8,22 +8,25 @@ import {MockPriceOracle} from "../src/oracles/MockPriceOracle.sol";
 import {StockHoursHook} from "../src/StockHoursHook.sol";
 import {DeployGuard} from "./DeployGuard.sol";
 
-/// @notice Deploy the hook to Base Sepolia, pointed at the official Uniswap v4 PoolManager.
-/// @dev Refuses every chain except 84532, including Ethereum mainnet (1) and Base mainnet (8453).
-///      Does not initialize a pool and does not add liquidity.
+/// @notice Deploy the hook on Base Sepolia, pointed at the official Uniswap v4 PoolManager.
+/// @dev Chain id must be 84532. The PoolManager address is the Base Sepolia deployment from
+///      https://developers.uniswap.org/docs/protocols/v4/deployments and is not overridable.
+///      Does not initialize a pool and does not add liquidity. `setDefaults` only publishes a template.
+///      `initialize` reverts until `configurePool` has registered that pool.
 ///
 ///      Required env: PRIVATE_KEY, and a Base Sepolia RPC when broadcasting.
-///      Optional env: HOOK_OWNER, POOL_MANAGER, ORACLE_ADDRESS.
-///      If ORACLE_ADDRESS is unset, a MockPriceOracle is deployed and set as the default.
-///      That mock starts empty, so swaps use the stale trading fee until it is updated or replaced.
+///      Optional env: HOOK_OWNER, ORACLE_ADDRESS.
+///      If ORACLE_ADDRESS is unset, a MockPriceOracle is deployed and stored as the template oracle.
+///      That mock starts empty. A pool still has to be registered, and its oracle has to be updated,
+///      or every swap on that pool uses the stale trading fee.
 contract DeployBaseSepolia is DeployGuard {
     function run() external {
-        _requireChain(CHAIN_BASE_SEPOLIA);
+        _requireBaseSepolia();
 
         uint256 key = vm.envUint("PRIVATE_KEY");
         address deployer = vm.addr(key);
         address owner = vm.envOr("HOOK_OWNER", deployer);
-        address poolManager = vm.envOr("POOL_MANAGER", BASE_SEPOLIA_POOL_MANAGER);
+        address poolManager = BASE_SEPOLIA_POOL_MANAGER;
         address oracle = vm.envOr("ORACLE_ADDRESS", address(0));
 
         (address predictedHook, bytes32 salt) = _mine(IPoolManager(poolManager), owner, deployer);

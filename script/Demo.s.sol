@@ -22,12 +22,14 @@ import {MockPriceOracle} from "../src/oracles/MockPriceOracle.sol";
 import {StockHoursHook} from "../src/StockHoursHook.sol";
 import {DeployGuard} from "./DeployGuard.sol";
 
-/// @notice Local simulation of three fee regimes. Do not broadcast this script and do not point it at a live chain.
+/// @notice Local simulation of the fee regimes. Do not broadcast this script.
 /// @dev Run: `forge script script/Demo.s.sol --tc Demo -vv`
-///      The session runs in a deployed helper so the hook can be mined from a real deployer address.
+///      Chain id must be 31337, which is what `forge script` uses for a local simulation.
+///      The session runs in a helper so the hook can be mined from a real deployer address.
+///      Each shot pushes its own price update before the swap.
 contract Demo is DeployGuard {
     function run() external {
-        _rejectMainnet();
+        _requireAnvil();
         new DemoSession().run();
     }
 }
@@ -54,10 +56,10 @@ contract DemoSession is Script {
 
         PoolSwapTest swapRouter = new PoolSwapTest(manager);
         PoolModifyLiquidityTest modifyRouter = new PoolModifyLiquidityTest(manager);
-        PoolKey memory openKey = _pool(manager, modifyRouter, swapRouter, hook);
-        PoolKey memory holidayKey = _pool(manager, modifyRouter, swapRouter, hook);
-        PoolKey memory closedKey = _pool(manager, modifyRouter, swapRouter, hook);
-        PoolKey memory staleKey = _pool(manager, modifyRouter, swapRouter, hook);
+        PoolKey memory openKey = _pool(manager, modifyRouter, swapRouter, hook, oracle);
+        PoolKey memory holidayKey = _pool(manager, modifyRouter, swapRouter, hook, oracle);
+        PoolKey memory closedKey = _pool(manager, modifyRouter, swapRouter, hook, oracle);
+        PoolKey memory staleKey = _pool(manager, modifyRouter, swapRouter, hook, oracle);
 
         console2.log("StockHoursHook", address(hook));
         console2.log("--- Wednesday 17 Jun 2026 09:30 America/New_York, fresh feed ---");
@@ -72,7 +74,9 @@ contract DemoSession is Script {
         console2.log("--- Same Saturday, feed five days old ---");
         vm.warp(SATURDAY_NIGHT);
         oracle.setRevert(false);
-        oracle.set(100e8, SATURDAY_NIGHT - 5 days);
+        uint256 agedAt = SATURDAY_NIGHT - 5 days;
+        oracle.set(100e8, agedAt);
+        console2.log("pushed updatedAt", agedAt);
         StockHoursHook.Status memory aged = hook.getStatus(staleKey.toId());
         console2.log("regime", uint8(aged.regime));
         console2.log("fee", aged.fee);
@@ -99,7 +103,9 @@ contract DemoSession is Script {
     ) internal {
         vm.warp(timestamp);
         oracle.setRevert(false);
-        oracle.set(100e8, fresh ? timestamp : timestamp - 2 hours);
+        uint256 published = fresh ? timestamp : timestamp - 2 hours;
+        oracle.set(100e8, published);
+        console2.log("pushed updatedAt", published);
         StockHoursHook.Status memory status = hook.getStatus(key.toId());
         console2.log("nyDate", status.nyDate);
         console2.log("marketOpen", status.marketOpen);
@@ -114,7 +120,8 @@ contract DemoSession is Script {
         PoolManager manager,
         PoolModifyLiquidityTest modifyRouter,
         PoolSwapTest swapRouter,
-        StockHoursHook hook
+        StockHoursHook hook,
+        MockPriceOracle oracle
     ) internal returns (PoolKey memory key) {
         MockERC20 a = new MockERC20("Tokenized stock", "cSTK", 18);
         MockERC20 b = new MockERC20("USD coin", "USDC", 18);
@@ -133,6 +140,7 @@ contract DemoSession is Script {
             tickSpacing: 60,
             hooks: IHooks(address(hook))
         });
+        hook.configurePool(key, 3_000, 10_000, 30_000, 1 hours, 4 days, 0, address(oracle));
         manager.initialize(key, SQRT_PRICE_1_1);
         modifyRouter.modifyLiquidity(
             key,

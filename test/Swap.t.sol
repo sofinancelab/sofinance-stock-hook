@@ -159,11 +159,11 @@ contract SwapTest is Fixture {
         vm.snapshotValue("warmOverhead", hookWarm - plainWarm);
 
         assertEq(hookCold, 212_253);
-        assertEq(plainCold, 143_195);
+        assertEq(plainCold, 143_207);
         assertEq(hookWarm, 164_151);
-        assertEq(plainWarm, 120_099);
-        assertEq(hookWarm - plainWarm, 44_052);
-        assertEq(hookCold - plainCold, 69_058);
+        assertEq(plainWarm, 120_111);
+        assertEq(hookWarm - plainWarm, 44_040);
+        assertEq(hookCold - plainCold, 69_046);
     }
 
     function _quote(PoolKey memory key) private view returns (uint24 fee) {

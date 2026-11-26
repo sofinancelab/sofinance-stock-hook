@@ -82,6 +82,7 @@ contract Fixture is Test {
 
     function _initHookPool() internal returns (PoolKey memory key) {
         key = _hookKey(60);
+        hook.configurePool(key, 3_000, 10_000, 30_000, 1 hours, 4 days, 0, address(oracle));
         manager.initialize(key, SQRT_PRICE_1_1);
         modifyRouter.modifyLiquidity(
             key,

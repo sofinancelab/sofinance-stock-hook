@@ -10,8 +10,8 @@ import {LPFeeLibrary} from "@uniswap/v4-core/src/libraries/LPFeeLibrary.sol";
 import {StockHoursHook} from "../src/StockHoursHook.sol";
 import {DeployGuard} from "./DeployGuard.sol";
 
-/// @notice Set one pool's fees, both staleness thresholds, ramp, and oracle.
-/// @dev Allowed on Base Sepolia and local Anvil only. The pool may already be initialized, or not.
+/// @notice Register one pool's fees, both staleness thresholds, ramp, and oracle.
+/// @dev Chain id must be 84532. Call this before `InitializePool`. The pool may already be initialized.
 ///
 ///      Env: PRIVATE_KEY, HOOK, CURRENCY0, CURRENCY1, ORACLE_ADDRESS.
 ///      Optional: TICK_SPACING (60), BASE_FEE (3000), CLOSED_FEE (10000), STALE_FEE (30000),
@@ -20,10 +20,7 @@ contract ConfigurePool is DeployGuard {
     error UnsortedCurrencies();
 
     function run() external {
-        _rejectMainnet();
-        if (block.chainid != CHAIN_BASE_SEPOLIA && block.chainid != CHAIN_ANVIL) {
-            revert UnsupportedChain(block.chainid);
-        }
+        _requireBaseSepolia();
 
         uint256 key = vm.envUint("PRIVATE_KEY");
         StockHoursHook hook = StockHoursHook(vm.envAddress("HOOK"));

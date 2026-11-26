@@ -8,11 +8,14 @@ import {PythOracleAdapter} from "../src/oracles/PythOracleAdapter.sol";
 import {MockAggregator, MockPyth} from "./mocks/FeedMocks.sol";
 
 contract OracleAdaptersTest is Test {
+    uint256 internal constant GRACE = 1 hours;
+
     function test_chainlink_happyPathAndFailures() public {
         MockAggregator feed = new MockAggregator();
-        ChainlinkOracleAdapter adapter = new ChainlinkOracleAdapter(address(feed));
+        (ChainlinkOracleAdapter adapter, MockAggregator sequencer) = _adapter(feed);
 
         feed.set(100e8, 1_700_000_000);
+        vm.warp(sequencer.startedAt() + GRACE + 1);
         (int256 price, uint256 updatedAt) = adapter.latestObservation();
         assertEq(price, 100e8);
         assertEq(updatedAt, 1_700_000_000);
@@ -38,44 +41,121 @@ contract OracleAdaptersTest is Test {
         assertEq(updatedAt, 0);
 
         vm.expectRevert(ChainlinkOracleAdapter.ZeroAddress.selector);
-        new ChainlinkOracleAdapter(address(0));
+        new ChainlinkOracleAdapter(address(0), address(sequencer), GRACE, 1 hours);
+        vm.expectRevert(ChainlinkOracleAdapter.ZeroAddress.selector);
+        new ChainlinkOracleAdapter(address(feed), address(0), GRACE, 1 hours);
     }
 
-    function test_pyth_happyPathAndFailures() public {
+    function test_chainlink_sequencerDownOrGraceIsUnusable() public {
+        MockAggregator feed = new MockAggregator();
+        (ChainlinkOracleAdapter adapter, MockAggregator sequencer) = _adapter(feed);
+        feed.set(100e8, 1_700_000_000);
+
+        sequencer.set(1, 1);
+        vm.warp(10 days);
+        (int256 price, uint256 updatedAt) = adapter.latestObservation();
+        assertEq(price, 0);
+        assertEq(updatedAt, 0);
+
+        sequencer.set(0, 1);
+        sequencer.setStartedAt(block.timestamp);
+        vm.warp(block.timestamp + GRACE);
+        (price, updatedAt) = adapter.latestObservation();
+        assertEq(price, 0, "elapsed == grace is still inside the window");
+
+        vm.warp(block.timestamp + 1);
+        (price, updatedAt) = adapter.latestObservation();
+        assertEq(price, 100e8);
+        assertEq(updatedAt, 1_700_000_000);
+
+        sequencer.setDown(true);
+        (price, updatedAt) = adapter.latestObservation();
+        assertEq(price, 0);
+    }
+
+    function test_chainlink_heartbeatIsStoredPerFeed() public {
+        MockAggregator feed = new MockAggregator();
+        MockAggregator sequencer = new MockAggregator();
+        sequencer.set(0, 1);
+        sequencer.setStartedAt(1);
+        ChainlinkOracleAdapter equity = new ChainlinkOracleAdapter(address(feed), address(sequencer), GRACE, 24 hours);
+        ChainlinkOracleAdapter fast = new ChainlinkOracleAdapter(address(feed), address(sequencer), GRACE, 1 hours);
+        assertEq(equity.heartbeat(), 24 hours);
+        assertEq(fast.heartbeat(), 1 hours);
+    }
+
+    function test_pyth_negativeExponentAndConfidence() public {
         MockPyth pyth = new MockPyth();
         bytes32 id = keccak256("AAPL");
-        PythOracleAdapter adapter = new PythOracleAdapter(address(pyth), id);
+        PythOracleAdapter adapter = new PythOracleAdapter(address(pyth), id, 50);
 
-        pyth.set(19_000_000_000, 1_700_000_100);
+        // 190.00000000 with expo -8 is 190. A negative exponent must not zero a positive price.
+        pyth.setFull(19_000_000_000, 0, -8, 1_700_000_100);
         (int256 price, uint256 updatedAt) = adapter.latestObservation();
-        assertEq(price, 19_000_000_000);
+        assertEq(price, 190);
         assertEq(updatedAt, 1_700_000_100);
 
-        pyth.set(0, 1_700_000_100);
+        // expo +2 multiplies: 190 * 100 = 19000.
+        pyth.setFull(190, 0, 2, 1_700_000_100);
+        (price, updatedAt) = adapter.latestObservation();
+        assertEq(price, 19_000);
+
+        // conf/price = 51 bps is wider than the 50 bps cap.
+        pyth.setFull(10_000, 51, 0, 1_700_000_100);
+        (price, updatedAt) = adapter.latestObservation();
+        assertEq(price, 0);
+        assertEq(updatedAt, 0);
+
+        // Equality is still accepted: 50 / 10000 = 50 bps.
+        pyth.setFull(10_000, 50, 0, 1_700_000_100);
+        (price, updatedAt) = adapter.latestObservation();
+        assertEq(price, 10_000);
+        assertEq(updatedAt, 1_700_000_100);
+
+        pyth.setFull(19_000_000_000, 0, -8, 0);
         (price, updatedAt) = adapter.latestObservation();
         assertEq(price, 0);
 
-        pyth.set(19_000_000_000, 1_700_000_100);
+        pyth.setFull(0, 0, -8, 1_700_000_100);
+        (price, updatedAt) = adapter.latestObservation();
+        assertEq(price, 0);
+
+        pyth.setFull(1, 0, -8, 1_700_000_100);
+        (price, updatedAt) = adapter.latestObservation();
+        assertEq(price, 0, "a positive mantissa that scales to zero is unusable");
+
         pyth.setDown(true);
+        pyth.setFull(19_000_000_000, 0, -8, 1_700_000_100);
         (price, updatedAt) = adapter.latestObservation();
         assertEq(price, 0);
         assertEq(updatedAt, 0);
 
         vm.expectRevert(PythOracleAdapter.InvalidPythConfig.selector);
-        new PythOracleAdapter(address(0), id);
+        new PythOracleAdapter(address(0), id, 50);
         vm.expectRevert(PythOracleAdapter.InvalidPythConfig.selector);
-        new PythOracleAdapter(address(pyth), bytes32(0));
+        new PythOracleAdapter(address(pyth), bytes32(0), 50);
+        vm.expectRevert(PythOracleAdapter.InvalidPythConfig.selector);
+        new PythOracleAdapter(address(pyth), id, 0);
+        vm.expectRevert(PythOracleAdapter.InvalidPythConfig.selector);
+        new PythOracleAdapter(address(pyth), id, 10_001);
     }
 
     function test_adapters_doNotRevertOnEmptyCode() public {
-        ChainlinkOracleAdapter chainlink = new ChainlinkOracleAdapter(address(0xBEEF));
+        ChainlinkOracleAdapter chainlink = new ChainlinkOracleAdapter(address(0xBEEF), address(0xCAFE), GRACE, 24 hours);
         (int256 price, uint256 updatedAt) = chainlink.latestObservation();
         assertEq(price, 0);
         assertEq(updatedAt, 0);
 
-        PythOracleAdapter pyth = new PythOracleAdapter(address(0xBEEF), keccak256("AAPL"));
+        PythOracleAdapter pyth = new PythOracleAdapter(address(0xBEEF), keccak256("AAPL"), 50);
         (price, updatedAt) = pyth.latestObservation();
         assertEq(price, 0);
         assertEq(updatedAt, 0);
+    }
+
+    function _adapter(MockAggregator feed) internal returns (ChainlinkOracleAdapter adapter, MockAggregator sequencer) {
+        sequencer = new MockAggregator();
+        sequencer.set(0, 1);
+        sequencer.setStartedAt(1);
+        adapter = new ChainlinkOracleAdapter(address(feed), address(sequencer), GRACE, 24 hours);
     }
 }

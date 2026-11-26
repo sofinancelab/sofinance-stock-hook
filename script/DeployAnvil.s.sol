@@ -16,7 +16,7 @@ contract DeployAnvil is DeployGuard {
     uint256 internal constant ANVIL_KEY = 0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80;
 
     function run() external {
-        _requireChain(CHAIN_ANVIL);
+        _requireAnvil();
 
         address deployer = vm.addr(ANVIL_KEY);
         uint64 nonce = vm.getNonce(deployer);

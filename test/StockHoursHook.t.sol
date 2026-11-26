@@ -2,13 +2,17 @@
 pragma solidity 0.8.26;
 
 import {IHooks} from "@uniswap/v4-core/src/interfaces/IHooks.sol";
+import {CustomRevert} from "@uniswap/v4-core/src/libraries/CustomRevert.sol";
+import {Hooks} from "@uniswap/v4-core/src/libraries/Hooks.sol";
 import {PoolKey} from "@uniswap/v4-core/src/types/PoolKey.sol";
 import {PoolIdLibrary} from "@uniswap/v4-core/src/types/PoolId.sol";
 
 import {NyseHolidaySeed} from "../src/libraries/NyseHolidaySeed.sol";
 import {NyseTime} from "../src/libraries/NyseTime.sol";
+import {ChainlinkOracleAdapter} from "../src/oracles/ChainlinkOracleAdapter.sol";
 import {StockHoursHook} from "../src/StockHoursHook.sol";
 import {Fixture} from "./Fixture.sol";
+import {MockAggregator} from "./mocks/FeedMocks.sol";
 
 contract StockHoursHookTest is Fixture {
     using PoolIdLibrary for PoolKey;
@@ -324,6 +328,8 @@ contract StockHoursHookTest is Fixture {
 
     function test_twoStepOwnership() public {
         address next = address(0x1111);
+        vm.expectEmit(true, true, false, true);
+        emit StockHoursHook.OwnershipTransferStarted(address(this), next);
         hook.transferOwnership(next);
         assertEq(hook.pendingOwner(), next);
         assertEq(hook.owner(), address(this));
@@ -333,6 +339,8 @@ contract StockHoursHookTest is Fixture {
         hook.acceptOwnership();
 
         vm.prank(next);
+        vm.expectEmit(true, true, false, true);
+        emit StockHoursHook.OwnershipTransferred(address(this), next);
         hook.acceptOwnership();
         assertEq(hook.owner(), next);
         assertEq(hook.pendingOwner(), address(0));
@@ -342,22 +350,60 @@ contract StockHoursHookTest is Fixture {
         hook.transferOwnership(address(0));
     }
 
-    function test_defaultsDoNotRewriteExistingPools() public {
+    function test_ownerSettersEmit() public {
+        PoolKey memory key = _hookKey(60);
+        vm.expectEmit(true, true, true, true);
+        emit StockHoursHook.PoolConfigured(key.toId(), 3_000, 10_000, 30_000, 1 hours, 4 days, 0, address(oracle));
+        hook.configurePool(key, 3_000, 10_000, 30_000, 1 hours, 4 days, 0, address(oracle));
+
+        vm.expectEmit(true, false, false, true);
+        emit StockHoursHook.HolidaySet(20261224, NyseTime.DAY_EARLY);
+        hook.setHoliday(20261224, NyseTime.DAY_EARLY);
+
+        uint32[] memory dates = new uint32[](1);
+        uint8[] memory kinds = new uint8[](1);
+        dates[0] = 20261231;
+        kinds[0] = NyseTime.DAY_NORMAL;
+        vm.expectEmit(true, false, false, true);
+        emit StockHoursHook.HolidaySet(20261231, NyseTime.DAY_NORMAL);
+        hook.setHolidays(dates, kinds);
+
+        vm.expectEmit(false, false, false, true);
+        emit StockHoursHook.DefaultsUpdated(4_000, 8_000, 12_000, 2 hours, 5 days, 0, address(oracle));
+        hook.setDefaults(4_000, 8_000, 12_000, 2 hours, 5 days, 0, address(oracle));
+
+        vm.recordLogs();
+        hook.seedDefaultCalendar();
+        assertEq(vm.getRecordedLogs().length, 23);
+    }
+
+    function test_unregisteredPoolRevertsAndIgnoresDefaultOracle() public {
         PoolKey memory key = _hookKey(60);
         hook.configurePool(key, 500, 1_000, 2_000, 2 hours, 2 days, 0, address(oracle));
-        hook.setDefaults(4_000, 8_000, 12_000, 3 hours, 5 days, 0, address(0));
+        hook.setDefaults(4_000, 8_000, 12_000, 3 hours, 5 days, 0, address(oracle));
 
         _fresh(OPEN);
         assertEq(hook.getStatus(key.toId()).fee, 500);
+        assertEq(hook.getPoolConfig(key.toId()).closedStaleThreshold, 2 days);
 
         PoolKey memory later = _hookKey(120);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                CustomRevert.WrappedError.selector,
+                address(hook),
+                IHooks.afterInitialize.selector,
+                abi.encodeWithSelector(StockHoursHook.PoolNotRegistered.selector),
+                abi.encodeWithSelector(Hooks.HookCallFailed.selector)
+            )
+        );
         manager.initialize(later, SQRT_PRICE_1_1);
-        assertEq(hook.getPoolConfig(key.toId()).closedStaleThreshold, 2 days);
-        assertEq(hook.getPoolConfig(later.toId()).baseFee, 4_000);
-        assertEq(hook.getPoolConfig(later.toId()).closedStaleThreshold, 5 days);
+
+        StockHoursHook.Status memory status = hook.getStatus(later.toId());
+        assertEq(uint8(status.regime), uint8(StockHoursHook.Regime.Stale));
+        assertEq(status.fee, hook.MAX_FEE());
+        assertFalse(status.oracleOk);
+        assertEq(status.oraclePrice, 0);
         assertEq(hook.getPoolConfig(later.toId()).oracle, address(0));
-        // No oracle was copied, so the new pool is on the stale fee even though the session is open.
-        assertEq(hook.getStatus(later.toId()).fee, 12_000);
     }
 
     function test_preconfigureSurvivesInitialize() public {
@@ -384,12 +430,73 @@ contract StockHoursHookTest is Fixture {
     function test_unconfiguredStatusUsesTheCeiling() public {
         PoolKey memory key = _hookKey(60);
         _fresh(OPEN);
-        // Not configured and not initialized: the view must not quote a cheap fee.
-        // setUp points the default oracle at the mock, but this pool id has no config yet.
+        // Not configured and not initialized: the view must not quote a cheap fee, and must not read defaultOracle.
         StockHoursHook.Status memory status = hook.getStatus(key.toId());
         assertEq(uint8(status.regime), uint8(StockHoursHook.Regime.Stale));
         assertEq(status.fee, hook.MAX_FEE());
         assertTrue(status.marketOpen);
+        assertFalse(status.oracleOk);
+        assertEq(status.oraclePrice, 0);
+    }
+
+    function test_halfDayEarlyClose() public {
+        PoolKey memory key = _withDefaults();
+        uint256 earlyOpen = 1_798_122_600; // Thu 24 Dec 2026 09:30 EST
+        uint256 lastMinute = 1_798_135_140; // 12:59 EST
+        uint256 earlyClose = 1_798_135_200; // 13:00 EST
+
+        _fresh(earlyOpen);
+        StockHoursHook.Status memory status = hook.getStatus(key.toId());
+        assertEq(status.nyDate, 20261224);
+        assertEq(status.dayKind, NyseTime.DAY_EARLY);
+        assertTrue(status.earlyClose);
+        assertTrue(status.marketOpen);
+        assertEq(status.sessionClose, 46_800);
+        assertEq(uint8(status.regime), uint8(StockHoursHook.Regime.Open));
+        assertEq(status.fee, 3_000);
+
+        _fresh(lastMinute);
+        status = hook.getStatus(key.toId());
+        assertTrue(status.marketOpen);
+        assertEq(status.fee, 3_000);
+
+        _fresh(earlyClose);
+        status = hook.getStatus(key.toId());
+        assertTrue(status.earlyClose);
+        assertFalse(status.marketOpen);
+        assertEq(uint8(status.regime), uint8(StockHoursHook.Regime.Closed));
+        assertEq(status.fee, 10_000);
+    }
+
+    function test_closingRamp() public {
+        PoolKey memory key = _hookKey(60);
+        hook.configurePool(key, 3_000, 10_000, 30_000, 1 hours, 4 days, 600, address(oracle));
+
+        _fresh(CLOSE + 300);
+        StockHoursHook.Status memory status = hook.getStatus(key.toId());
+        assertFalse(status.marketOpen);
+        assertTrue(status.inRamp);
+        assertEq(uint8(status.regime), uint8(StockHoursHook.Regime.Ramping));
+        assertEq(status.fee, 6_500);
+
+        _fresh(CLOSE + 600);
+        status = hook.getStatus(key.toId());
+        assertFalse(status.inRamp);
+        assertEq(uint8(status.regime), uint8(StockHoursHook.Regime.Closed));
+        assertEq(status.fee, 10_000);
+    }
+
+    function test_datesAfter2027AreTradingDays() public {
+        PoolKey memory key = _withDefaults();
+        uint256 monday = 1_830_524_400; // Mon 3 Jan 2028 10:00 EST, not in the seed
+        _fresh(monday);
+        StockHoursHook.Status memory status = hook.getStatus(key.toId());
+        assertEq(status.nyDate, 20280103);
+        assertEq(status.dayKind, NyseTime.DAY_NORMAL);
+        assertTrue(status.tradingDay);
+        assertTrue(status.marketOpen);
+        assertEq(uint8(status.regime), uint8(StockHoursHook.Regime.Open));
+        assertEq(status.fee, 3_000);
     }
 
     function testFuzz_feeConfig(
@@ -410,12 +517,18 @@ contract StockHoursHookTest is Fixture {
 
         if (baseFee > closedFee || closedFee > staleFee) {
             vm.expectRevert(StockHoursHook.FeeOrderInvalid.selector);
-            hook.configurePool(key, baseFee, closedFee, staleFee, staleAfter, closedStaleThreshold, ramp, address(oracle));
+            hook.configurePool(
+                key, baseFee, closedFee, staleFee, staleAfter, closedStaleThreshold, ramp, address(oracle)
+            );
         } else if (closedStaleThreshold < staleAfter) {
             vm.expectRevert(StockHoursHook.StaleAfterOutOfBounds.selector);
-            hook.configurePool(key, baseFee, closedFee, staleFee, staleAfter, closedStaleThreshold, ramp, address(oracle));
+            hook.configurePool(
+                key, baseFee, closedFee, staleFee, staleAfter, closedStaleThreshold, ramp, address(oracle)
+            );
         } else {
-            hook.configurePool(key, baseFee, closedFee, staleFee, staleAfter, closedStaleThreshold, ramp, address(oracle));
+            hook.configurePool(
+                key, baseFee, closedFee, staleFee, staleAfter, closedStaleThreshold, ramp, address(oracle)
+            );
             assertEq(hook.getPoolConfig(key.toId()).closedStaleThreshold, closedStaleThreshold);
         }
     }
@@ -547,6 +660,35 @@ contract StockHoursHookTest is Fixture {
         assertGt(status.oracleAge, 1 hours);
         assertEq(uint8(status.regime), uint8(StockHoursHook.Regime.Stale));
         assertEq(status.fee, 30_000);
+    }
+
+    function test_chainlinkSequencerDownIsStale() public {
+        MockAggregator feed = new MockAggregator();
+        MockAggregator sequencer = new MockAggregator();
+        feed.set(100e8, OPEN);
+        sequencer.set(1, OPEN);
+        sequencer.setStartedAt(OPEN - 1 days);
+        ChainlinkOracleAdapter adapter =
+            new ChainlinkOracleAdapter(address(feed), address(sequencer), 1 hours, 24 hours);
+
+        PoolKey memory key = _hookKey(60);
+        // 24h heartbeat: two hours of silence during the session is still fresh.
+        hook.configurePool(key, 3_000, 10_000, 30_000, 24 hours, 4 days, 0, address(adapter));
+        vm.warp(OPEN);
+        StockHoursHook.Status memory status = hook.getStatus(key.toId());
+        assertFalse(status.oracleOk);
+        assertEq(uint8(status.regime), uint8(StockHoursHook.Regime.Stale));
+        assertEq(status.fee, 30_000);
+
+        sequencer.set(0, OPEN);
+        sequencer.setStartedAt(OPEN - 2 hours);
+        vm.warp(OPEN + 2 hours);
+        feed.set(100e8, OPEN);
+        status = hook.getStatus(key.toId());
+        assertTrue(status.oracleOk);
+        assertEq(status.oracleAge, 2 hours);
+        assertEq(uint8(status.regime), uint8(StockHoursHook.Regime.Open));
+        assertEq(status.fee, 3_000);
     }
 
     function _withDefaults() internal returns (PoolKey memory key) {

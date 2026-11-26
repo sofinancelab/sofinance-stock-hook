@@ -20,8 +20,9 @@ import {NyseTime} from "./libraries/NyseTime.sol";
 ///      than `closedStaleThreshold`. A feed that cannot be read is always the stale trading fee. A swap is never reverted
 ///      because the oracle is down.
 ///
-///      Callbacks: `afterInitialize` (register the pool) and `beforeSwap` (override the LP fee for that swap).
-///      The fee override is `fee | LPFeeLibrary.OVERRIDE_FEE_FLAG`, which PoolManager applies only on dynamic-fee pools.
+///      Callbacks: `afterInitialize` (reject a pool the owner has not pre-registered) and `beforeSwap` (override the
+///      LP fee for that swap). The fee override is `fee | LPFeeLibrary.OVERRIDE_FEE_FLAG`, which PoolManager applies
+///      only on dynamic-fee pools. `staleAfter` is stored per pool so it can match that pool's feed heartbeat.
 contract StockHoursHook is BaseHook {
     using LPFeeLibrary for uint24;
     using PoolIdLibrary for PoolKey;
@@ -50,6 +51,7 @@ contract StockHoursHook is BaseHook {
         uint24 closedFee;
         uint24 staleFee;
         uint16 rampSeconds;
+        /// @dev Open-session age cap for this pool's feed. Set it from that feed's heartbeat.
         uint32 staleAfter;
         uint32 closedStaleThreshold;
         bool exists;
@@ -84,19 +86,19 @@ contract StockHoursHook is BaseHook {
         uint8 regimePlusOne;
     }
 
-    /// @notice Open-session trading fee copied onto pools that have not been configured yet. 0.30%.
+    /// @notice Published open-session fee template. Not applied to a pool. 0.30%.
     uint24 public defaultBaseFee = 3_000;
-    /// @notice Trading fee used when the session is closed and the feed is still fresh. 1%.
+    /// @notice Published closed-session fee template. Not applied to a pool. 1%.
     uint24 public defaultClosedFee = 10_000;
-    /// @notice Trading fee used when the feed is stale or unusable. 3%.
+    /// @notice Published stale-feed fee template. Not applied to a pool. 3%.
     uint24 public defaultStaleFee = 30_000;
-    /// @notice During the regular session, a readable feed older than this is stale. Default is one hour.
+    /// @notice Published open-session age template. Not applied to a pool. One hour.
     uint32 public defaultStaleAfter = 1 hours;
-    /// @notice While the session is closed, a readable feed older than this is stale. Default is four days.
+    /// @notice Published closed-hours age template. Not applied to a pool. Four days.
     uint32 public defaultClosedStaleThreshold = 4 days;
-    /// @notice Ramp width in seconds. Zero disables the ramp.
+    /// @notice Published ramp template in seconds. Not applied to a pool.
     uint16 public defaultRampSeconds;
-    /// @notice Oracle copied onto newly initialized pools. The zero address means "stale until configured".
+    /// @notice Published oracle template. Not read for an unregistered pool and not copied on initialize.
     address public defaultOracle;
 
     address public owner;
@@ -148,6 +150,8 @@ contract StockHoursHook is BaseHook {
     error ArrayLengthMismatch();
     error HookMismatch();
     error NotDynamicFeePool();
+    /// @notice `initialize` was called for a pool the owner has not passed to `configurePool`.
+    error PoolNotRegistered();
 
     modifier onlyOwner() {
         if (msg.sender != owner) revert NotOwner();
@@ -308,21 +312,12 @@ contract StockHoursHook is BaseHook {
 
     // ----------------------------------------------- Hooks -----------------------------------------------
 
+    /// @dev Reverts unless `configurePool` already registered this pool. The published defaults, including
+    ///      `defaultOracle`, are not copied onto an unregistered pool.
     function _afterInitialize(address, PoolKey calldata key, uint160, int24) internal override returns (bytes4) {
         if (!key.fee.isDynamicFee()) revert NotDynamicFeePool();
         PoolId id = key.toId();
-        if (!_configs[id].exists) {
-            _writeConfig(
-                id,
-                defaultBaseFee,
-                defaultClosedFee,
-                defaultStaleFee,
-                defaultStaleAfter,
-                defaultClosedStaleThreshold,
-                defaultRampSeconds,
-                defaultOracle
-            );
-        }
+        if (!_configs[id].exists) revert PoolNotRegistered();
         emit PoolInitialized(id);
         return BaseHook.afterInitialize.selector;
     }
@@ -350,6 +345,7 @@ contract StockHoursHook is BaseHook {
         PoolConfig memory cfg = _configs[id];
         _fillClock(status, asOf, cfg.exists ? cfg.rampSeconds : 0);
 
+        // An unregistered id does not fall back to `defaultOracle`.
         (int256 price, uint256 updatedAt, bool ok) = _readOracle(cfg.exists ? cfg.oracle : address(0));
         status.oracleOk = ok;
         status.oraclePrice = ok ? price : int256(0);
@@ -493,7 +489,9 @@ contract StockHoursHook is BaseHook {
         if (baseFee > MAX_FEE || closedFee > MAX_FEE || staleFee > MAX_FEE) revert FeeOutOfBounds();
         if (baseFee > closedFee || closedFee > staleFee) revert FeeOrderInvalid();
         if (staleAfter < MIN_STALE_AFTER || staleAfter > MAX_STALE_AFTER) revert StaleAfterOutOfBounds();
-        if (closedStaleThreshold < staleAfter || closedStaleThreshold > MAX_STALE_AFTER) revert StaleAfterOutOfBounds();
+        if (closedStaleThreshold < staleAfter || closedStaleThreshold > MAX_STALE_AFTER) {
+            revert StaleAfterOutOfBounds();
+        }
         if (rampSeconds > MAX_RAMP_SECONDS) revert RampTooLong();
     }
 
