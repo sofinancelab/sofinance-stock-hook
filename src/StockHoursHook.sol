@@ -1,0 +1,487 @@
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.26;
+
+import {BaseHook} from "@uniswap/v4-periphery/src/utils/BaseHook.sol";
+import {Hooks} from "@uniswap/v4-core/src/libraries/Hooks.sol";
+import {LPFeeLibrary} from "@uniswap/v4-core/src/libraries/LPFeeLibrary.sol";
+import {PoolId, PoolIdLibrary} from "@uniswap/v4-core/src/types/PoolId.sol";
+import {PoolKey} from "@uniswap/v4-core/src/types/PoolKey.sol";
+import {BeforeSwapDelta, BeforeSwapDeltaLibrary} from "@uniswap/v4-core/src/types/BeforeSwapDelta.sol";
+import {IPoolManager} from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
+
+import {IPriceOracle} from "./interfaces/IPriceOracle.sol";
+import {NyseHolidaySeed} from "./libraries/NyseHolidaySeed.sol";
+import {NyseTime} from "./libraries/NyseTime.sol";
+
+/// @title StockHoursHook
+/// @notice Uniswap v4 dynamic-fee hook for tokenized-stock pools.
+/// @dev While the NYSE regular session is open and the price feed is fresh, the pool charges its base trading fee.
+///      Outside that session the pool charges a higher trading fee. If the feed is missing or older than the pool's
+///      threshold, the pool charges its highest trading fee. A swap is never reverted because the oracle is down.
+///
+///      Callbacks: `afterInitialize` (register the pool) and `beforeSwap` (override the LP fee for that swap).
+///      The fee override is `fee | LPFeeLibrary.OVERRIDE_FEE_FLAG`, which PoolManager applies only on dynamic-fee pools.
+contract StockHoursHook is BaseHook {
+    using LPFeeLibrary for uint24;
+    using PoolIdLibrary for PoolKey;
+
+    /// @notice Hundredths of a bip. 3_000 = 0.30%, 10_000 = 1%, 1_000_000 = 100%. Uniswap's own cap is 100%.
+    uint24 public constant MAX_FEE = 100_000; // 10%
+    uint32 public constant MIN_STALE_AFTER = 30;
+    uint32 public constant MAX_STALE_AFTER = 14 days;
+    uint16 public constant MAX_RAMP_SECONDS = 30 minutes;
+
+    /// @dev Gas forwarded to the oracle. A feed that runs away is treated as stale instead of failing the swap.
+    uint256 public constant ORACLE_GAS_LIMIT = 150_000;
+
+    /// @dev `RegimeChanged.previousRegime` uses this when the pool has not reported a regime yet.
+    uint8 public constant NO_REGIME = 255;
+
+    enum Regime {
+        Open,
+        Ramping,
+        Closed,
+        Stale
+    }
+
+    struct PoolConfig {
+        uint24 baseFee;
+        uint24 closedFee;
+        uint24 staleFee;
+        uint16 rampSeconds;
+        uint32 staleAfter;
+        bool exists;
+        address oracle;
+    }
+
+    /// @notice Clock plus the fee a swap at `asOf` would be charged. Built for indexers and a later MCP tool.
+    struct Status {
+        Regime regime;
+        uint24 fee;
+        bool marketOpen;
+        bool inRamp;
+        bool feedStale;
+        bool tradingDay;
+        bool earlyClose;
+        bool oracleOk;
+        uint8 dayKind;
+        uint8 weekday;
+        bool isDst;
+        uint32 nyDate;
+        uint32 secondsSinceMidnight;
+        uint32 sessionOpen;
+        uint32 sessionClose;
+        int256 oraclePrice;
+        uint256 oracleUpdatedAt;
+        uint256 oracleAge;
+    }
+
+    struct Runtime {
+        uint24 lastFee;
+        uint8 regimePlusOne;
+    }
+
+    /// @notice Open-session trading fee copied onto pools that have not been configured yet. 0.30%.
+    uint24 public defaultBaseFee = 3_000;
+    /// @notice Trading fee used when the session is closed and the feed is still fresh. 1%.
+    uint24 public defaultClosedFee = 10_000;
+    /// @notice Trading fee used when the feed is stale or unusable. 3%.
+    uint24 public defaultStaleFee = 30_000;
+    /// @notice Age, in seconds, after which a feed is stale. Default is one hour.
+    uint32 public defaultStaleAfter = 1 hours;
+    /// @notice Ramp width in seconds. Zero disables the ramp.
+    uint16 public defaultRampSeconds;
+    /// @notice Oracle copied onto newly initialized pools. The zero address means "stale until configured".
+    address public defaultOracle;
+
+    address public owner;
+    address public pendingOwner;
+
+    mapping(PoolId id => PoolConfig config) internal _configs;
+    mapping(PoolId id => Runtime runtime) internal _runtime;
+    mapping(uint32 yyyymmdd => uint8 kind) public dayKindOf;
+
+    event PoolInitialized(PoolId indexed poolId);
+    event PoolConfigured(
+        PoolId indexed poolId,
+        uint24 baseFee,
+        uint24 closedFee,
+        uint24 staleFee,
+        uint32 staleAfter,
+        uint16 rampSeconds,
+        address oracle
+    );
+    event DefaultsUpdated(
+        uint24 baseFee, uint24 closedFee, uint24 staleFee, uint32 staleAfter, uint16 rampSeconds, address oracle
+    );
+    event HolidaySet(uint32 indexed yyyymmdd, uint8 kind);
+    /// @notice Emitted on every swap. `regime` is the fee regime actually charged.
+    event FeeApplied(
+        PoolId indexed poolId, Regime regime, uint24 fee, bool marketOpen, bool feedStale, uint256 oracleUpdatedAt
+    );
+    /// @notice Emitted when the charged regime changes. `previousRegime == NO_REGIME` on the first observation.
+    event RegimeChanged(PoolId indexed poolId, uint8 previousRegime, uint8 newRegime, uint24 fee);
+    event OwnershipTransferStarted(address indexed previousOwner, address indexed newOwner);
+    event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
+
+    error NotOwner();
+    error NotPendingOwner();
+    error ZeroAddress();
+    error FeeOutOfBounds();
+    error FeeOrderInvalid();
+    error StaleAfterOutOfBounds();
+    error RampTooLong();
+    error InvalidDayKind();
+    error InvalidDate();
+    error ArrayLengthMismatch();
+    error HookMismatch();
+    error NotDynamicFeePool();
+
+    modifier onlyOwner() {
+        if (msg.sender != owner) revert NotOwner();
+        _;
+    }
+
+    constructor(IPoolManager manager_, address owner_) BaseHook(manager_) {
+        if (owner_ == address(0)) revert ZeroAddress();
+        owner = owner_;
+        _seedCalendar();
+        emit OwnershipTransferred(address(0), owner_);
+    }
+
+    /// @inheritdoc BaseHook
+    function getHookPermissions() public pure override returns (Hooks.Permissions memory) {
+        return Hooks.Permissions({
+            beforeInitialize: false,
+            afterInitialize: true,
+            beforeAddLiquidity: false,
+            afterAddLiquidity: false,
+            beforeRemoveLiquidity: false,
+            afterRemoveLiquidity: false,
+            beforeSwap: true,
+            afterSwap: false,
+            beforeDonate: false,
+            afterDonate: false,
+            beforeSwapReturnDelta: false,
+            afterSwapReturnDelta: false,
+            afterAddLiquidityReturnDelta: false,
+            afterRemoveLiquidityReturnDelta: false
+        });
+    }
+
+    // ----------------------------------------------- Admin -----------------------------------------------
+
+    function transferOwnership(address nextOwner) external onlyOwner {
+        if (nextOwner == address(0)) revert ZeroAddress();
+        pendingOwner = nextOwner;
+        emit OwnershipTransferStarted(owner, nextOwner);
+    }
+
+    function acceptOwnership() external {
+        if (msg.sender != pendingOwner) revert NotPendingOwner();
+        emit OwnershipTransferred(owner, msg.sender);
+        owner = msg.sender;
+        pendingOwner = address(0);
+    }
+
+    /// @notice Fees and oracle copied onto pools at initialization. Does not change pools that already exist.
+    function setDefaults(
+        uint24 baseFee,
+        uint24 closedFee,
+        uint24 staleFee,
+        uint32 staleAfter,
+        uint16 rampSeconds,
+        address oracle
+    ) external onlyOwner {
+        _validateFees(baseFee, closedFee, staleFee, staleAfter, rampSeconds);
+        defaultBaseFee = baseFee;
+        defaultClosedFee = closedFee;
+        defaultStaleFee = staleFee;
+        defaultStaleAfter = staleAfter;
+        defaultRampSeconds = rampSeconds;
+        defaultOracle = oracle;
+        emit DefaultsUpdated(baseFee, closedFee, staleFee, staleAfter, rampSeconds, oracle);
+    }
+
+    /// @notice Set one pool's fees, staleness threshold, ramp, and oracle. Callable before or after initialization.
+    function configurePool(
+        PoolKey calldata key,
+        uint24 baseFee,
+        uint24 closedFee,
+        uint24 staleFee,
+        uint32 staleAfter,
+        uint16 rampSeconds,
+        address oracle
+    ) external onlyOwner {
+        if (address(key.hooks) != address(this)) revert HookMismatch();
+        _validateFees(baseFee, closedFee, staleFee, staleAfter, rampSeconds);
+        _writeConfig(key.toId(), baseFee, closedFee, staleFee, staleAfter, rampSeconds, oracle);
+    }
+
+    /// @notice `kind` is 0 (normal session), 1 (closed all day), or 2 (early close at 13:00 America/New_York).
+    function setHoliday(uint32 yyyymmdd, uint8 kind) external onlyOwner {
+        _setHoliday(yyyymmdd, kind);
+    }
+
+    function setHolidays(uint32[] calldata dates, uint8[] calldata kinds) external onlyOwner {
+        if (dates.length != kinds.length) revert ArrayLengthMismatch();
+        uint256 length = dates.length;
+        for (uint256 i; i < length; ++i) {
+            _setHoliday(dates[i], kinds[i]);
+        }
+    }
+
+    /// @notice Rewrite the 2026 and 2027 NYSE dates. Entries the owner added for other dates are left in place.
+    function seedDefaultCalendar() external onlyOwner {
+        _seedCalendar();
+    }
+
+    // ----------------------------------------------- Views -----------------------------------------------
+
+    function getPoolConfig(PoolId id) external view returns (PoolConfig memory) {
+        return _configs[id];
+    }
+
+    /// @notice Regime and trading fee a swap in this block would be charged.
+    function quoteFee(PoolId id) external view returns (Regime regime, uint24 fee) {
+        Status memory status = _quote(id, block.timestamp);
+        return (status.regime, status.fee);
+    }
+
+    function getStatus(PoolId id) external view returns (Status memory) {
+        return _quote(id, block.timestamp);
+    }
+
+    /// @notice Same as `getStatus`, evaluated at `timestamp` instead of the current block.
+    function getStatusAt(PoolId id, uint256 timestamp) external view returns (Status memory) {
+        return _quote(id, timestamp);
+    }
+
+    /// @notice NYSE clock at `timestamp`, independent of any pool. Ramp is a per-pool setting and is not applied here.
+    function describeClock(uint256 timestamp)
+        external
+        view
+        returns (
+            uint32 nyDate,
+            uint8 weekday,
+            uint32 secondsSinceMidnight,
+            bool isDst,
+            uint8 dayKind,
+            bool tradingDay,
+            bool marketOpen,
+            bool earlyClose,
+            uint32 sessionOpen,
+            uint32 sessionClose
+        )
+    {
+        NyseTime.NyStamp memory ny = NyseTime.toNewYork(timestamp);
+        uint8 kind = _dayKind(ny);
+        NyseTime.Session memory session = NyseTime.assess(ny, kind, 0);
+        return (
+            ny.yyyymmdd,
+            ny.weekday,
+            ny.secondsSinceMidnight,
+            ny.isDst,
+            kind,
+            session.tradingDay,
+            session.marketOpen,
+            session.earlyClose,
+            session.openAt,
+            session.closeAt
+        );
+    }
+
+    // ----------------------------------------------- Hooks -----------------------------------------------
+
+    function _afterInitialize(address, PoolKey calldata key, uint160, int24) internal override returns (bytes4) {
+        if (!key.fee.isDynamicFee()) revert NotDynamicFeePool();
+        PoolId id = key.toId();
+        if (!_configs[id].exists) {
+            _writeConfig(
+                id,
+                defaultBaseFee,
+                defaultClosedFee,
+                defaultStaleFee,
+                defaultStaleAfter,
+                defaultRampSeconds,
+                defaultOracle
+            );
+        }
+        emit PoolInitialized(id);
+        return BaseHook.afterInitialize.selector;
+    }
+
+    function _beforeSwap(address, PoolKey calldata key, IPoolManager.SwapParams calldata, bytes calldata)
+        internal
+        override
+        returns (bytes4, BeforeSwapDelta, uint24)
+    {
+        PoolId id = key.toId();
+        Status memory status = _quote(id, block.timestamp);
+        _recordRuntime(id, key, status);
+        emit FeeApplied(id, status.regime, status.fee, status.marketOpen, status.feedStale, status.oracleUpdatedAt);
+        return
+            (
+                BaseHook.beforeSwap.selector,
+                BeforeSwapDeltaLibrary.ZERO_DELTA,
+                status.fee | LPFeeLibrary.OVERRIDE_FEE_FLAG
+            );
+    }
+
+    // ---------------------------------------------- Internal ---------------------------------------------
+
+    function _quote(PoolId id, uint256 asOf) internal view returns (Status memory status) {
+        PoolConfig memory cfg = _configs[id];
+        NyseTime.NyStamp memory ny = NyseTime.toNewYork(asOf);
+        uint8 kind = _dayKind(ny);
+        uint16 ramp = cfg.exists ? cfg.rampSeconds : 0;
+        NyseTime.Session memory session = NyseTime.assess(ny, kind, ramp);
+
+        status.dayKind = kind;
+        status.weekday = ny.weekday;
+        status.isDst = ny.isDst;
+        status.nyDate = ny.yyyymmdd;
+        status.secondsSinceMidnight = ny.secondsSinceMidnight;
+        status.sessionOpen = session.openAt;
+        status.sessionClose = session.closeAt;
+        status.tradingDay = session.tradingDay;
+        status.earlyClose = session.earlyClose;
+        status.marketOpen = session.marketOpen;
+        status.inRamp = session.inPreOpenRamp || session.inPostCloseRamp;
+
+        (int256 price, uint256 updatedAt, bool ok) = _readOracle(cfg.exists ? cfg.oracle : address(0));
+        status.oracleOk = ok;
+        status.oraclePrice = ok ? price : int256(0);
+        status.oracleUpdatedAt = ok ? updatedAt : 0;
+        status.oracleAge = ok && updatedAt <= asOf ? asOf - updatedAt : type(uint256).max;
+
+        bool fresh = ok && updatedAt <= asOf && asOf - updatedAt <= (cfg.exists ? cfg.staleAfter : 0);
+        status.feedStale = !fresh;
+
+        if (!cfg.exists) {
+            // An unconfigured pool must not trade at a zero fee. Charge the ceiling.
+            status.regime = Regime.Stale;
+            status.fee = MAX_FEE;
+            status.feedStale = true;
+            return status;
+        }
+
+        if (!fresh) {
+            status.regime = Regime.Stale;
+            status.fee = cfg.staleFee;
+        } else if (session.marketOpen) {
+            status.regime = Regime.Open;
+            status.fee = cfg.baseFee;
+        } else if (session.inPreOpenRamp) {
+            uint256 secondsUntilOpen = uint256(session.openAt) - uint256(ny.secondsSinceMidnight);
+            uint256 elapsed = uint256(cfg.rampSeconds) - secondsUntilOpen;
+            status.regime = Regime.Ramping;
+            status.fee = _lerp(cfg.closedFee, cfg.baseFee, elapsed, cfg.rampSeconds);
+        } else if (session.inPostCloseRamp) {
+            uint256 elapsed = uint256(ny.secondsSinceMidnight) - uint256(session.closeAt);
+            status.regime = Regime.Ramping;
+            status.fee = _lerp(cfg.baseFee, cfg.closedFee, elapsed, cfg.rampSeconds);
+        } else {
+            status.regime = Regime.Closed;
+            status.fee = cfg.closedFee;
+        }
+    }
+
+    function _recordRuntime(PoolId id, PoolKey calldata key, Status memory status) internal {
+        Runtime memory runtime = _runtime[id];
+        uint8 current = uint8(status.regime);
+        uint8 previous = runtime.regimePlusOne == 0 ? NO_REGIME : runtime.regimePlusOne - 1;
+        bool regimeChanged = previous != current;
+        bool feeChanged = runtime.lastFee != status.fee;
+
+        if (feeChanged) {
+            // The returned override is what this swap charges. The stored fee is for readers of slot0.
+            poolManager.updateDynamicLPFee(key, status.fee);
+            runtime.lastFee = status.fee;
+        }
+        if (regimeChanged) {
+            runtime.regimePlusOne = current + 1;
+            emit RegimeChanged(id, previous, current, status.fee);
+        }
+        if (regimeChanged || feeChanged) _runtime[id] = runtime;
+    }
+
+    /// @dev A static call with a gas stipend. Short or failed return data is a stale feed.
+    ///      `try/catch` is not used: a successful call that returns too few bytes reverts during ABI
+    ///      decoding, and that revert is not catchable.
+    function _readOracle(address oracle) internal view returns (int256 price, uint256 updatedAt, bool ok) {
+        if (oracle.code.length == 0) return (0, 0, false);
+        (bool success, bytes memory data) =
+            oracle.staticcall{gas: ORACLE_GAS_LIMIT}(abi.encodeCall(IPriceOracle.latestObservation, ()));
+        if (!success || data.length < 64) return (0, 0, false);
+        assembly ("memory-safe") {
+            price := mload(add(data, 32))
+            updatedAt := mload(add(data, 64))
+        }
+        if (price <= 0 || updatedAt == 0) return (0, 0, false);
+        ok = true;
+    }
+
+    function _dayKind(NyseTime.NyStamp memory ny) internal view returns (uint8) {
+        if (ny.weekday == 0 || ny.weekday == 6) return NyseTime.DAY_NORMAL;
+        return dayKindOf[ny.yyyymmdd];
+    }
+
+    function _writeConfig(
+        PoolId id,
+        uint24 baseFee,
+        uint24 closedFee,
+        uint24 staleFee,
+        uint32 staleAfter,
+        uint16 rampSeconds,
+        address oracle
+    ) internal {
+        PoolConfig storage cfg = _configs[id];
+        cfg.baseFee = baseFee;
+        cfg.closedFee = closedFee;
+        cfg.staleFee = staleFee;
+        cfg.rampSeconds = rampSeconds;
+        cfg.staleAfter = staleAfter;
+        cfg.oracle = oracle;
+        cfg.exists = true;
+        emit PoolConfigured(id, baseFee, closedFee, staleFee, staleAfter, rampSeconds, oracle);
+    }
+
+    function _seedCalendar() internal {
+        uint256 n = NyseHolidaySeed.count();
+        for (uint256 i; i < n; ++i) {
+            (uint32 yyyymmdd, uint8 kind) = NyseHolidaySeed.entry(i);
+            dayKindOf[yyyymmdd] = kind;
+            emit HolidaySet(yyyymmdd, kind);
+        }
+    }
+
+    function _setHoliday(uint32 yyyymmdd, uint8 kind) internal {
+        if (kind > NyseTime.DAY_EARLY) revert InvalidDayKind();
+        uint256 year = yyyymmdd / 10_000;
+        uint256 month = (yyyymmdd / 100) % 100;
+        uint256 day = yyyymmdd % 100;
+        if (year < 2020 || year > 2100 || month == 0 || month > 12 || day == 0 || day > 31) revert InvalidDate();
+        dayKindOf[yyyymmdd] = kind;
+        emit HolidaySet(yyyymmdd, kind);
+    }
+
+    function _validateFees(uint24 baseFee, uint24 closedFee, uint24 staleFee, uint32 staleAfter, uint16 rampSeconds)
+        internal
+        pure
+    {
+        if (baseFee > MAX_FEE || closedFee > MAX_FEE || staleFee > MAX_FEE) revert FeeOutOfBounds();
+        if (baseFee > closedFee || closedFee > staleFee) revert FeeOrderInvalid();
+        if (staleAfter < MIN_STALE_AFTER || staleAfter > MAX_STALE_AFTER) revert StaleAfterOutOfBounds();
+        if (rampSeconds > MAX_RAMP_SECONDS) revert RampTooLong();
+    }
+
+    /// @dev Linear interpolation from `fromFee` toward `toFee`. `elapsed >= window` returns `toFee`.
+    function _lerp(uint24 fromFee, uint24 toFee, uint256 elapsed, uint256 window) internal pure returns (uint24) {
+        if (window == 0 || elapsed >= window) return toFee;
+        if (toFee >= fromFee) {
+            return uint24(uint256(fromFee) + (uint256(toFee) - uint256(fromFee)) * elapsed / window);
+        }
+        return uint24(uint256(fromFee) - (uint256(fromFee) - uint256(toFee)) * elapsed / window);
+    }
+}

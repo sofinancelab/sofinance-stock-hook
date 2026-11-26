@@ -1,0 +1,398 @@
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.26;
+
+import {IHooks} from "@uniswap/v4-core/src/interfaces/IHooks.sol";
+import {PoolKey} from "@uniswap/v4-core/src/types/PoolKey.sol";
+import {PoolIdLibrary} from "@uniswap/v4-core/src/types/PoolId.sol";
+
+import {NyseHolidaySeed} from "../src/libraries/NyseHolidaySeed.sol";
+import {NyseTime} from "../src/libraries/NyseTime.sol";
+import {StockHoursHook} from "../src/StockHoursHook.sol";
+import {Fixture} from "./Fixture.sol";
+
+contract StockHoursHookTest is Fixture {
+    using PoolIdLibrary for PoolKey;
+
+    // Wednesday 17 June 2026, a normal session. 09:30 and 16:00 America/New_York.
+    uint256 internal constant OPEN = 1_781_703_000;
+    uint256 internal constant JUST_BEFORE_OPEN = 1_781_702_999;
+    uint256 internal constant JUST_BEFORE_CLOSE = 1_781_726_399;
+    uint256 internal constant CLOSE = 1_781_726_400;
+    uint256 internal constant SATURDAY = 1_781_971_200;
+
+    // Thanksgiving 2026 and the early close the next day.
+    uint256 internal constant THANKSGIVING = 1_795_705_200; // 10:00
+    uint256 internal constant BLACK_FRIDAY_OPEN = 1_795_802_340; // 12:59
+    uint256 internal constant BLACK_FRIDAY_CLOSE = 1_795_802_400; // 13:00
+
+    function test_seededCalendar_matchesNyse2026And2027() public view {
+        assertEq(NyseHolidaySeed.count(), 23);
+        for (uint256 i; i < 23; ++i) {
+            (uint32 date, uint8 kind) = NyseHolidaySeed.entry(i);
+            assertEq(hook.dayKindOf(date), kind);
+        }
+        assertEq(hook.dayKindOf(20261126), NyseTime.DAY_CLOSED);
+        assertEq(hook.dayKindOf(20261127), NyseTime.DAY_EARLY);
+        assertEq(hook.dayKindOf(20261224), NyseTime.DAY_EARLY);
+        assertEq(hook.dayKindOf(20270705), NyseTime.DAY_CLOSED);
+        assertEq(hook.dayKindOf(20271224), NyseTime.DAY_CLOSED);
+        assertEq(hook.dayKindOf(20271126), NyseTime.DAY_EARLY);
+        // 2 July 2027 and 31 December 2027 are ordinary sessions.
+        assertEq(hook.dayKindOf(20270702), NyseTime.DAY_NORMAL);
+        assertEq(hook.dayKindOf(20271231), NyseTime.DAY_NORMAL);
+    }
+
+    function test_regimes_openClosedHolidayEarlyAndWeekend() public {
+        PoolKey memory key = _withDefaults();
+        _fresh(OPEN);
+        StockHoursHook.Status memory status = hook.getStatus(key.toId());
+        assertEq(uint8(status.regime), uint8(StockHoursHook.Regime.Open));
+        assertEq(status.fee, 3_000);
+        assertTrue(status.marketOpen);
+        assertFalse(status.feedStale);
+
+        _fresh(JUST_BEFORE_OPEN);
+        status = hook.getStatus(key.toId());
+        assertEq(uint8(status.regime), uint8(StockHoursHook.Regime.Closed));
+        assertEq(status.fee, 10_000);
+        assertFalse(status.marketOpen);
+
+        _fresh(JUST_BEFORE_CLOSE);
+        status = hook.getStatus(key.toId());
+        assertTrue(status.marketOpen);
+        assertEq(status.fee, 3_000);
+
+        _fresh(CLOSE);
+        status = hook.getStatus(key.toId());
+        assertEq(uint8(status.regime), uint8(StockHoursHook.Regime.Closed));
+        assertEq(status.fee, 10_000);
+
+        _fresh(SATURDAY);
+        status = hook.getStatus(key.toId());
+        assertEq(uint8(status.regime), uint8(StockHoursHook.Regime.Closed));
+        assertFalse(status.tradingDay);
+
+        _fresh(THANKSGIVING);
+        status = hook.getStatus(key.toId());
+        assertEq(status.nyDate, 20261126);
+        assertEq(status.dayKind, NyseTime.DAY_CLOSED);
+        assertEq(uint8(status.regime), uint8(StockHoursHook.Regime.Closed));
+        assertEq(status.fee, 10_000);
+        assertFalse(status.marketOpen);
+
+        _fresh(BLACK_FRIDAY_OPEN);
+        status = hook.getStatus(key.toId());
+        assertTrue(status.earlyClose);
+        assertTrue(status.marketOpen);
+        assertEq(status.sessionClose, 46_800);
+        assertEq(status.fee, 3_000);
+
+        _fresh(BLACK_FRIDAY_CLOSE);
+        status = hook.getStatus(key.toId());
+        assertFalse(status.marketOpen);
+        assertEq(status.fee, 10_000);
+    }
+
+    function test_dstMondays_useTheRightOffset() public {
+        PoolKey memory key = _withDefaults();
+        // Monday 9 March 2026 09:30 EDT, the session after the spring transition.
+        _fresh(1_773_063_000);
+        assertTrue(hook.getStatus(key.toId()).marketOpen);
+        assertTrue(hook.getStatus(key.toId()).isDst);
+        // Monday 2 November 2026 09:30 EST, the session after the fall transition.
+        _fresh(1_793_629_800);
+        StockHoursHook.Status memory status = hook.getStatus(key.toId());
+        assertTrue(status.marketOpen);
+        assertFalse(status.isDst);
+        assertEq(status.fee, 3_000);
+        // Same Monday at 16:00 EST is already closed.
+        _fresh(1_793_653_200);
+        assertFalse(hook.getStatus(key.toId()).marketOpen);
+    }
+
+    function test_observationRules_2027() public {
+        PoolKey memory key = _withDefaults();
+        _fresh(1_814_536_800); // Friday 2 July 2027 10:00, ordinary session
+        assertTrue(hook.getStatus(key.toId()).marketOpen);
+        assertEq(hook.getStatus(key.toId()).fee, 3_000);
+
+        _fresh(1_814_796_000); // Monday 5 July 2027, Independence Day observed
+        StockHoursHook.Status memory status = hook.getStatus(key.toId());
+        assertEq(status.nyDate, 20270705);
+        assertFalse(status.marketOpen);
+        assertEq(status.fee, 10_000);
+
+        _fresh(1_813_327_200); // Friday 18 June 2027, Juneteenth observed
+        assertEq(hook.getStatus(key.toId()).nyDate, 20270618);
+        assertFalse(hook.getStatus(key.toId()).marketOpen);
+
+        _fresh(1_806_069_600); // Good Friday 2027
+        assertFalse(hook.getStatus(key.toId()).marketOpen);
+
+        _fresh(1_829_660_400); // Friday 24 December 2027, Christmas observed, full close
+        status = hook.getStatus(key.toId());
+        assertEq(status.dayKind, NyseTime.DAY_CLOSED);
+        assertFalse(status.marketOpen);
+
+        _fresh(1_830_283_200); // Friday 31 December 2027, ordinary session
+        assertTrue(hook.getStatus(key.toId()).marketOpen);
+
+        _fresh(1_827_250_200); // Friday 26 November 2027 12:30, early close
+        assertTrue(hook.getStatus(key.toId()).marketOpen);
+        _fresh(1_827_252_000); // 13:00
+        assertFalse(hook.getStatus(key.toId()).marketOpen);
+    }
+
+    function test_staleFeed_outranksTheSession() public {
+        PoolKey memory key = _withDefaults();
+        vm.warp(OPEN);
+        oracle.set(100e8, OPEN - hook.defaultStaleAfter() - 1);
+        StockHoursHook.Status memory status = hook.getStatus(key.toId());
+        assertTrue(status.marketOpen);
+        assertTrue(status.feedStale);
+        assertEq(uint8(status.regime), uint8(StockHoursHook.Regime.Stale));
+        assertEq(status.fee, 30_000);
+
+        // Age equal to the threshold is still fresh.
+        oracle.set(100e8, OPEN - hook.defaultStaleAfter());
+        status = hook.getStatus(key.toId());
+        assertFalse(status.feedStale);
+        assertEq(status.fee, 3_000);
+
+        // A closed session with a fresh print uses the closed fee, not the stale fee.
+        _fresh(SATURDAY);
+        assertEq(hook.getStatus(key.toId()).fee, 10_000);
+
+        // The same Saturday with an old print uses the stale fee.
+        oracle.set(100e8, SATURDAY - 2 hours);
+        status = hook.getStatus(key.toId());
+        assertEq(uint8(status.regime), uint8(StockHoursHook.Regime.Stale));
+        assertEq(status.fee, 30_000);
+        assertFalse(status.marketOpen);
+    }
+
+    function test_oracleFailureModes_doNotLookFresh() public {
+        PoolKey memory key = _withDefaults();
+        vm.warp(OPEN);
+
+        oracle.set(0, OPEN);
+        assertEq(hook.getStatus(key.toId()).fee, 30_000);
+
+        oracle.set(-1, OPEN);
+        assertEq(hook.getStatus(key.toId()).fee, 30_000);
+
+        oracle.set(100e8, 0);
+        assertEq(hook.getStatus(key.toId()).fee, 30_000);
+
+        oracle.set(100e8, OPEN + 1);
+        StockHoursHook.Status memory status = hook.getStatus(key.toId());
+        assertTrue(status.feedStale);
+        assertEq(status.oracleAge, type(uint256).max);
+
+        oracle.setRevert(true);
+        status = hook.getStatus(key.toId());
+        assertFalse(status.oracleOk);
+        assertEq(status.fee, 30_000);
+
+        oracle.setRevert(false);
+        oracle.setBurnGas(true);
+        status = hook.getStatus(key.toId());
+        assertFalse(status.oracleOk);
+        assertEq(uint8(status.regime), uint8(StockHoursHook.Regime.Stale));
+
+        hook.configurePool(key, 3_000, 10_000, 30_000, 1 hours, 0, address(0xBEEF));
+        status = hook.getStatus(key.toId());
+        assertEq(status.fee, 30_000);
+        assertFalse(status.oracleOk);
+    }
+
+    function test_ramp_interpolatesAndStaleStillWins() public {
+        PoolKey memory key = _hookKey(60);
+        hook.configurePool(key, 3_000, 10_000, 30_000, 1 hours, 600, address(oracle));
+
+        uint256 pre = OPEN - 300;
+        _fresh(pre);
+        StockHoursHook.Status memory status = hook.getStatus(key.toId());
+        assertTrue(status.inRamp);
+        assertEq(uint8(status.regime), uint8(StockHoursHook.Regime.Ramping));
+        assertEq(status.fee, 6_500);
+
+        _fresh(OPEN);
+        assertEq(hook.getStatus(key.toId()).fee, 3_000);
+
+        uint256 post = CLOSE + 300;
+        _fresh(post);
+        status = hook.getStatus(key.toId());
+        assertEq(uint8(status.regime), uint8(StockHoursHook.Regime.Ramping));
+        assertEq(status.fee, 6_500);
+
+        _fresh(CLOSE + 600);
+        assertEq(hook.getStatus(key.toId()).fee, 10_000);
+
+        vm.warp(pre);
+        oracle.set(100e8, pre - 2 hours);
+        status = hook.getStatus(key.toId());
+        assertTrue(status.inRamp);
+        assertEq(uint8(status.regime), uint8(StockHoursHook.Regime.Stale));
+        assertEq(status.fee, 30_000);
+    }
+
+    function test_ownerCanEditTheCalendar() public {
+        hook.setHoliday(20260617, NyseTime.DAY_CLOSED);
+        _fresh(OPEN);
+        PoolKey memory key = _withDefaults();
+        assertFalse(hook.getStatus(key.toId()).marketOpen);
+        assertEq(hook.getStatus(key.toId()).fee, 10_000);
+
+        hook.setHoliday(20260617, NyseTime.DAY_NORMAL);
+        assertTrue(hook.getStatus(key.toId()).marketOpen);
+
+        hook.setHoliday(20261126, NyseTime.DAY_NORMAL);
+        _fresh(THANKSGIVING);
+        assertTrue(hook.getStatus(key.toId()).marketOpen);
+
+        hook.seedDefaultCalendar();
+        assertEq(hook.dayKindOf(20261126), NyseTime.DAY_CLOSED);
+        assertFalse(hook.getStatus(key.toId()).marketOpen);
+    }
+
+    function test_accessControl_andFeeBounds() public {
+        PoolKey memory key = _hookKey(60);
+        address stranger = address(0xB0B);
+
+        vm.startPrank(stranger);
+        vm.expectRevert(StockHoursHook.NotOwner.selector);
+        hook.configurePool(key, 3_000, 10_000, 30_000, 1 hours, 0, address(oracle));
+        vm.expectRevert(StockHoursHook.NotOwner.selector);
+        hook.setHoliday(20260102, NyseTime.DAY_CLOSED);
+        vm.expectRevert(StockHoursHook.NotOwner.selector);
+        hook.setDefaults(3_000, 10_000, 30_000, 1 hours, 0, address(oracle));
+        vm.expectRevert(StockHoursHook.NotOwner.selector);
+        hook.transferOwnership(stranger);
+        vm.stopPrank();
+
+        vm.expectRevert(StockHoursHook.FeeOrderInvalid.selector);
+        hook.configurePool(key, 10_000, 3_000, 30_000, 1 hours, 0, address(oracle));
+        vm.expectRevert(StockHoursHook.FeeOrderInvalid.selector);
+        hook.configurePool(key, 3_000, 30_000, 10_000, 1 hours, 0, address(oracle));
+        vm.expectRevert(StockHoursHook.FeeOutOfBounds.selector);
+        hook.configurePool(key, 3_000, 10_000, 100_001, 1 hours, 0, address(oracle));
+        vm.expectRevert(StockHoursHook.StaleAfterOutOfBounds.selector);
+        hook.configurePool(key, 3_000, 10_000, 30_000, 29, 0, address(oracle));
+        vm.expectRevert(StockHoursHook.RampTooLong.selector);
+        hook.configurePool(key, 3_000, 10_000, 30_000, 1 hours, uint16(30 minutes + 1), address(oracle));
+        vm.expectRevert(StockHoursHook.InvalidDayKind.selector);
+        hook.setHoliday(20260618, 3);
+        vm.expectRevert(StockHoursHook.InvalidDate.selector);
+        hook.setHoliday(20190101, NyseTime.DAY_CLOSED);
+
+        PoolKey memory other = key;
+        other.hooks = IHooks(address(0x1234));
+        vm.expectRevert(StockHoursHook.HookMismatch.selector);
+        hook.configurePool(other, 3_000, 10_000, 30_000, 1 hours, 0, address(oracle));
+
+        uint32[] memory dates = new uint32[](1);
+        uint8[] memory kinds = new uint8[](2);
+        vm.expectRevert(StockHoursHook.ArrayLengthMismatch.selector);
+        hook.setHolidays(dates, kinds);
+    }
+
+    function test_twoStepOwnership() public {
+        address next = address(0x1111);
+        hook.transferOwnership(next);
+        assertEq(hook.pendingOwner(), next);
+        assertEq(hook.owner(), address(this));
+
+        vm.prank(address(0x2222));
+        vm.expectRevert(StockHoursHook.NotPendingOwner.selector);
+        hook.acceptOwnership();
+
+        vm.prank(next);
+        hook.acceptOwnership();
+        assertEq(hook.owner(), next);
+        assertEq(hook.pendingOwner(), address(0));
+
+        vm.prank(next);
+        vm.expectRevert(StockHoursHook.ZeroAddress.selector);
+        hook.transferOwnership(address(0));
+    }
+
+    function test_defaultsDoNotRewriteExistingPools() public {
+        PoolKey memory key = _hookKey(60);
+        hook.configurePool(key, 500, 1_000, 2_000, 2 hours, 0, address(oracle));
+        hook.setDefaults(4_000, 8_000, 12_000, 3 hours, 0, address(0));
+
+        _fresh(OPEN);
+        assertEq(hook.getStatus(key.toId()).fee, 500);
+
+        PoolKey memory later = _hookKey(120);
+        manager.initialize(later, SQRT_PRICE_1_1);
+        assertEq(hook.getPoolConfig(later.toId()).baseFee, 4_000);
+        assertEq(hook.getPoolConfig(later.toId()).oracle, address(0));
+        // No oracle was copied, so the new pool is on the stale fee even though the session is open.
+        assertEq(hook.getStatus(later.toId()).fee, 12_000);
+    }
+
+    function test_preconfigureSurvivesInitialize() public {
+        PoolKey memory key = _hookKey(60);
+        hook.configurePool(key, 400, 800, 1_600, 90, 0, address(oracle));
+        manager.initialize(key, SQRT_PRICE_1_1);
+        assertEq(hook.getPoolConfig(key.toId()).baseFee, 400);
+        assertTrue(hook.getPoolConfig(key.toId()).exists);
+    }
+
+    function test_staticFeePoolIsRejected() public {
+        PoolKey memory key = _hookKey(60);
+        key.fee = 3_000;
+        vm.expectRevert();
+        manager.initialize(key, SQRT_PRICE_1_1);
+    }
+
+    function test_unminedAddressCannotDeploy() public {
+        vm.expectRevert();
+        new StockHoursHook(manager, address(this));
+    }
+
+    function test_unconfiguredStatusUsesTheCeiling() public {
+        PoolKey memory key = _hookKey(60);
+        _fresh(OPEN);
+        // Not configured and not initialized: the view must not quote a cheap fee.
+        // setUp points the default oracle at the mock, but this pool id has no config yet.
+        StockHoursHook.Status memory status = hook.getStatus(key.toId());
+        assertEq(uint8(status.regime), uint8(StockHoursHook.Regime.Stale));
+        assertEq(status.fee, hook.MAX_FEE());
+        assertTrue(status.marketOpen);
+    }
+
+    function testFuzz_feeConfig(uint24 baseFee, uint24 closedFee, uint24 staleFee, uint32 staleAfter, uint16 ramp)
+        public
+    {
+        baseFee = uint24(bound(baseFee, 0, hook.MAX_FEE()));
+        closedFee = uint24(bound(closedFee, 0, hook.MAX_FEE()));
+        staleFee = uint24(bound(staleFee, 0, hook.MAX_FEE()));
+        staleAfter = uint32(bound(staleAfter, hook.MIN_STALE_AFTER(), hook.MAX_STALE_AFTER()));
+        ramp = uint16(bound(ramp, 0, hook.MAX_RAMP_SECONDS()));
+        PoolKey memory key = _hookKey(60);
+
+        if (baseFee <= closedFee && closedFee <= staleFee) {
+            hook.configurePool(key, baseFee, closedFee, staleFee, staleAfter, ramp, address(oracle));
+            assertEq(hook.getPoolConfig(key.toId()).staleFee, staleFee);
+        } else {
+            vm.expectRevert(StockHoursHook.FeeOrderInvalid.selector);
+            hook.configurePool(key, baseFee, closedFee, staleFee, staleAfter, ramp, address(oracle));
+        }
+    }
+
+    function testFuzz_strangerCannotSetHoliday(address stranger, uint8 kind) public {
+        vm.assume(stranger != address(this));
+        kind = uint8(bound(kind, 0, 2));
+        vm.prank(stranger);
+        vm.expectRevert(StockHoursHook.NotOwner.selector);
+        hook.setHoliday(20260618, kind);
+    }
+
+    function _withDefaults() internal returns (PoolKey memory key) {
+        key = _hookKey(60);
+        hook.configurePool(key, 3_000, 10_000, 30_000, 1 hours, 0, address(oracle));
+    }
+}
