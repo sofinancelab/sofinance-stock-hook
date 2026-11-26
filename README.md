@@ -15,11 +15,11 @@ Fees are Uniswap units: hundredths of a bip. `3000` is 0.30%, `10000` is 1%, `10
 | Regime | When | Default fee |
 | --- | --- | --- |
 | Open | Regular session, feed newer than `staleAfter` | 0.30% (`3000`) |
-| Closed | Session closed, feed newer than `closedStaleAfter` | 1% (`10000`) |
+| Closed | Session closed, feed newer than `closedStaleThreshold` | 1% (`10000`) |
 | Stale | Session: feed older than 1 hour. Closed hours: feed older than 4 days. Or the read failed | 3% (`30000`) |
 | Ramping | Optional. A linear blend between the closed fee and the base fee in a window around the bell | off (`0` seconds) |
 
-Staleness is split by session. During the regular session, a readable feed older than `staleAfter` (default one hour) charges the stale fee. While the session is closed, the pool charges the closed fee unless the feed is older than `closedStaleAfter` (default four days, enough for a weekend plus a long holiday). Age equal to the threshold is still fresh. A failed read, an empty account, a non-positive price, a zero timestamp, or a timestamp in the future is always the stale fee, in either session.
+Staleness is split by session. During the regular session, a readable feed older than `staleAfter` (default one hour) charges the stale fee. While the session is closed, the pool charges the closed fee unless the feed is older than `closedStaleThreshold` (default four days, enough for a weekend plus a long holiday). Age equal to the threshold is still fresh. A failed read, an empty account, a non-positive price, a zero timestamp, or a timestamp in the future is always the stale fee, in either session.
 
 Monday 09:30 is a regular session, so Friday's close (about 65 hours old) charges the stale fee at the open. Saturday and Sunday with that same print charge the closed fee, because 65 hours is inside four days.
 
@@ -31,7 +31,7 @@ Every fee, both staleness thresholds, the ramp, and the oracle are set per pool 
 
 - `0 <= baseFee <= closedFee <= staleFee <= 100_000` (10%)
 - `staleAfter` from 30 seconds to 14 days
-- `closedStaleAfter` from `staleAfter` through 14 days
+- `closedStaleThreshold` from `staleAfter` through 14 days
 - ramp from 0 to 30 minutes
 
 Defaults apply to a pool the first time it is initialized, unless the owner already called `configurePool`. Changing the defaults does not rewrite a pool that already has a config.
@@ -48,7 +48,7 @@ Defaults apply to a pool the first time it is initialized, unless the owner alre
 
 The constructor seeds the NYSE holiday calendar for 2026 and 2027 (23 entries: full closes and the three early closes). The owner can replace any date with `setHoliday` / `setHolidays`, and can restore the seed with `seedDefaultCalendar`. Day kinds are `0` normal, `1` closed, `2` early close.
 
-`staleAfter` is only the regular-session window. Raising it above about 65 hours would charge the base fee at Monday's open against Friday's close. `closedStaleAfter` does not affect that open. It only decides when a closed session stops charging the closed fee and starts charging the stale fee.
+`staleAfter` is only the regular-session window. Raising it above about 65 hours would charge the base fee at Monday's open against Friday's close. `closedStaleThreshold` does not affect that open. It only decides when a closed session stops charging the closed fee and starts charging the stale fee.
 
 ## Oracle
 
@@ -146,7 +146,7 @@ Copy `.env.example` to `.env`.
 | `ORACLE_ADDRESS` | Optional. An `IPriceOracle`. If unset, the Base Sepolia script deploys `MockPriceOracle` and swaps use the stale fee until it is updated. |
 | `HOOK`, `CURRENCY0`, `CURRENCY1` | Configure and initialize. Currencies must already be sorted (`currency0 < currency1`). |
 | `TICK_SPACING`, `SQRT_PRICE_X96` | Optional. Default spacing 60, price 1:1. |
-| `BASE_FEE`, `CLOSED_FEE`, `STALE_FEE`, `STALE_AFTER`, `CLOSED_STALE_AFTER`, `RAMP_SECONDS` | Optional. The defaults in the table above. `CLOSED_STALE_AFTER` defaults to 345600 (4 days). |
+| `BASE_FEE`, `CLOSED_FEE`, `STALE_FEE`, `STALE_AFTER`, `CLOSED_STALE_THRESHOLD`, `RAMP_SECONDS` | Optional. The defaults in the table above. `CLOSED_STALE_THRESHOLD` defaults to 345600 (4 days). |
 
 Local Anvil (chain id 31337). The script uses Anvil's public default key and deploys a PoolManager, a mock oracle, and the mined hook:
 

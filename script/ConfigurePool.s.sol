@@ -15,7 +15,7 @@ import {DeployGuard} from "./DeployGuard.sol";
 ///
 ///      Env: PRIVATE_KEY, HOOK, CURRENCY0, CURRENCY1, ORACLE_ADDRESS.
 ///      Optional: TICK_SPACING (60), BASE_FEE (3000), CLOSED_FEE (10000), STALE_FEE (30000),
-///      STALE_AFTER (3600), CLOSED_STALE_AFTER (345600), RAMP_SECONDS (0).
+///      STALE_AFTER (3600), CLOSED_STALE_THRESHOLD (345600), RAMP_SECONDS (0).
 contract ConfigurePool is DeployGuard {
     error UnsortedCurrencies();
 
@@ -43,12 +43,12 @@ contract ConfigurePool is DeployGuard {
         uint24 closedFee = uint24(vm.envOr("CLOSED_FEE", uint256(10_000)));
         uint24 staleFee = uint24(vm.envOr("STALE_FEE", uint256(30_000)));
         uint32 staleAfter = uint32(vm.envOr("STALE_AFTER", uint256(1 hours)));
-        uint32 closedStaleAfter = uint32(vm.envOr("CLOSED_STALE_AFTER", uint256(4 days)));
+        uint32 closedStaleThreshold = uint32(vm.envOr("CLOSED_STALE_THRESHOLD", uint256(4 days)));
         uint16 rampSeconds = uint16(vm.envOr("RAMP_SECONDS", uint256(0)));
         address oracle = vm.envAddress("ORACLE_ADDRESS");
 
         vm.startBroadcast(key);
-        hook.configurePool(poolKey, baseFee, closedFee, staleFee, staleAfter, closedStaleAfter, rampSeconds, oracle);
+        hook.configurePool(poolKey, baseFee, closedFee, staleFee, staleAfter, closedStaleThreshold, rampSeconds, oracle);
         vm.stopBroadcast();
 
         console2.log("Configured pool on hook", address(hook));

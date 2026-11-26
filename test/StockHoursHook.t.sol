@@ -171,12 +171,12 @@ contract StockHoursHookTest is Fixture {
         assertFalse(status.feedStale);
         assertFalse(status.marketOpen);
 
-        // Past closedStaleAfter, the closed session escalates.
+        // Past closedStaleThreshold, the closed session escalates.
         oracle.set(100e8, SATURDAY - 4 days - 1);
         status = hook.getStatus(key.toId());
         assertEq(uint8(status.regime), uint8(StockHoursHook.Regime.Stale));
         assertEq(status.fee, 30_000);
-        assertEq(status.closedStaleAfter, 4 days);
+        assertEq(status.closedStaleThreshold, 4 days);
     }
 
     function test_oracleFailureModes_doNotLookFresh() public {
@@ -237,7 +237,7 @@ contract StockHoursHookTest is Fixture {
         _fresh(CLOSE + 600);
         assertEq(hook.getStatus(key.toId()).fee, 10_000);
 
-        // Two hours is inside closedStaleAfter, so the pre-open ramp still blends.
+        // Two hours is inside closedStaleThreshold, so the pre-open ramp still blends.
         vm.warp(pre);
         oracle.set(100e8, pre - 2 hours);
         status = hook.getStatus(key.toId());
@@ -352,9 +352,9 @@ contract StockHoursHookTest is Fixture {
 
         PoolKey memory later = _hookKey(120);
         manager.initialize(later, SQRT_PRICE_1_1);
-        assertEq(hook.getPoolConfig(key.toId()).closedStaleAfter, 2 days);
+        assertEq(hook.getPoolConfig(key.toId()).closedStaleThreshold, 2 days);
         assertEq(hook.getPoolConfig(later.toId()).baseFee, 4_000);
-        assertEq(hook.getPoolConfig(later.toId()).closedStaleAfter, 5 days);
+        assertEq(hook.getPoolConfig(later.toId()).closedStaleThreshold, 5 days);
         assertEq(hook.getPoolConfig(later.toId()).oracle, address(0));
         // No oracle was copied, so the new pool is on the stale fee even though the session is open.
         assertEq(hook.getStatus(later.toId()).fee, 12_000);
@@ -365,7 +365,7 @@ contract StockHoursHookTest is Fixture {
         hook.configurePool(key, 400, 800, 1_600, 90, 1 days, 0, address(oracle));
         manager.initialize(key, SQRT_PRICE_1_1);
         assertEq(hook.getPoolConfig(key.toId()).baseFee, 400);
-        assertEq(hook.getPoolConfig(key.toId()).closedStaleAfter, 1 days);
+        assertEq(hook.getPoolConfig(key.toId()).closedStaleThreshold, 1 days);
         assertTrue(hook.getPoolConfig(key.toId()).exists);
     }
 
@@ -397,26 +397,26 @@ contract StockHoursHookTest is Fixture {
         uint24 closedFee,
         uint24 staleFee,
         uint32 staleAfter,
-        uint32 closedStaleAfter,
+        uint32 closedStaleThreshold,
         uint16 ramp
     ) public {
         baseFee = uint24(bound(baseFee, 0, hook.MAX_FEE()));
         closedFee = uint24(bound(closedFee, 0, hook.MAX_FEE()));
         staleFee = uint24(bound(staleFee, 0, hook.MAX_FEE()));
         staleAfter = uint32(bound(staleAfter, hook.MIN_STALE_AFTER(), hook.MAX_STALE_AFTER()));
-        closedStaleAfter = uint32(bound(closedStaleAfter, hook.MIN_STALE_AFTER(), hook.MAX_STALE_AFTER()));
+        closedStaleThreshold = uint32(bound(closedStaleThreshold, hook.MIN_STALE_AFTER(), hook.MAX_STALE_AFTER()));
         ramp = uint16(bound(ramp, 0, hook.MAX_RAMP_SECONDS()));
         PoolKey memory key = _hookKey(60);
 
         if (baseFee > closedFee || closedFee > staleFee) {
             vm.expectRevert(StockHoursHook.FeeOrderInvalid.selector);
-            hook.configurePool(key, baseFee, closedFee, staleFee, staleAfter, closedStaleAfter, ramp, address(oracle));
-        } else if (closedStaleAfter < staleAfter) {
+            hook.configurePool(key, baseFee, closedFee, staleFee, staleAfter, closedStaleThreshold, ramp, address(oracle));
+        } else if (closedStaleThreshold < staleAfter) {
             vm.expectRevert(StockHoursHook.StaleAfterOutOfBounds.selector);
-            hook.configurePool(key, baseFee, closedFee, staleFee, staleAfter, closedStaleAfter, ramp, address(oracle));
+            hook.configurePool(key, baseFee, closedFee, staleFee, staleAfter, closedStaleThreshold, ramp, address(oracle));
         } else {
-            hook.configurePool(key, baseFee, closedFee, staleFee, staleAfter, closedStaleAfter, ramp, address(oracle));
-            assertEq(hook.getPoolConfig(key.toId()).closedStaleAfter, closedStaleAfter);
+            hook.configurePool(key, baseFee, closedFee, staleFee, staleAfter, closedStaleThreshold, ramp, address(oracle));
+            assertEq(hook.getPoolConfig(key.toId()).closedStaleThreshold, closedStaleThreshold);
         }
     }
 
