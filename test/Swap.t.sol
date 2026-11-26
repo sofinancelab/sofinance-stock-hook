@@ -132,6 +132,8 @@ contract SwapTest is Fixture {
     /// @dev Setup is not metered. Both pools charge 3000 (open session, fresh feed, ramp off).
     ///      Each figure is `PoolSwapTest.swap` callee gas (`vm.lastCallGas`), the call that enters
     ///      `PoolManager.unlock` and `PoolManager.swap`. Written to `snapshots/SwapTest.json`.
+    ///      The pins are for the optimized build. `forge coverage` turns the optimizer off, so this
+    ///      test does not hold under that command.
     function test_snapshot_swapGas_hookVsPlain() public {
         vm.pauseGasMetering();
         PoolKey memory hookKey = _initHookPool();
@@ -156,12 +158,12 @@ contract SwapTest is Fixture {
         vm.snapshotValue("coldOverhead", hookCold - plainCold);
         vm.snapshotValue("warmOverhead", hookWarm - plainWarm);
 
-        assertEq(hookCold, 211_989);
+        assertEq(hookCold, 212_253);
         assertEq(plainCold, 143_195);
-        assertEq(hookWarm, 163_887);
+        assertEq(hookWarm, 164_151);
         assertEq(plainWarm, 120_099);
-        assertEq(hookWarm - plainWarm, 43_788);
-        assertEq(hookCold - plainCold, 68_794);
+        assertEq(hookWarm - plainWarm, 44_052);
+        assertEq(hookCold - plainCold, 69_058);
     }
 
     function _quote(PoolKey memory key) private view returns (uint24 fee) {

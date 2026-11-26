@@ -30,7 +30,7 @@ contract DeployAnvil is DeployGuard {
         PoolManager manager = new PoolManager(deployer);
         MockPriceOracle oracle = new MockPriceOracle();
         StockHoursHook hook = _deployMined(IPoolManager(address(manager)), deployer, salt, predictedHook);
-        hook.setDefaults(3_000, 10_000, 30_000, 1 hours, 0, address(oracle));
+        hook.setDefaults(3_000, 10_000, 30_000, 1 hours, 4 days, 0, address(oracle));
         vm.stopBroadcast();
 
         if (address(manager) != predictedManager) revert HookAddressMismatch(predictedManager, address(manager));

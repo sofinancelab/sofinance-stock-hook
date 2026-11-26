@@ -35,7 +35,7 @@ contract DeployBaseSepolia is DeployGuard {
             oracle = address(mock);
             console2.log("Deployed MockPriceOracle", oracle);
         }
-        hook.setDefaults(3_000, 10_000, 30_000, 1 hours, 0, oracle);
+        hook.setDefaults(3_000, 10_000, 30_000, 1 hours, 4 days, 0, oracle);
         vm.stopBroadcast();
 
         console2.log("StockHoursHook", address(hook));

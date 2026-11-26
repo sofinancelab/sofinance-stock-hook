@@ -15,9 +15,10 @@ import {NyseTime} from "./libraries/NyseTime.sol";
 
 /// @title StockHoursHook
 /// @notice Uniswap v4 dynamic-fee hook for tokenized-stock pools.
-/// @dev While the NYSE regular session is open and the price feed is fresh, the pool charges its base trading fee.
-///      Outside that session the pool charges a higher trading fee. If the feed is missing or older than the pool's
-///      threshold, the pool charges its highest trading fee. A swap is never reverted because the oracle is down.
+/// @dev While the NYSE regular session is open and the price feed is newer than `staleAfter`, the pool charges its
+///      base trading fee. While the session is closed, it charges the closed trading fee unless the feed is older
+///      than `closedStaleAfter`. A feed that cannot be read is always the stale trading fee. A swap is never reverted
+///      because the oracle is down.
 ///
 ///      Callbacks: `afterInitialize` (register the pool) and `beforeSwap` (override the LP fee for that swap).
 ///      The fee override is `fee | LPFeeLibrary.OVERRIDE_FEE_FLAG`, which PoolManager applies only on dynamic-fee pools.
@@ -50,6 +51,7 @@ contract StockHoursHook is BaseHook {
         uint24 staleFee;
         uint16 rampSeconds;
         uint32 staleAfter;
+        uint32 closedStaleAfter;
         bool exists;
         address oracle;
     }
@@ -74,6 +76,7 @@ contract StockHoursHook is BaseHook {
         int256 oraclePrice;
         uint256 oracleUpdatedAt;
         uint256 oracleAge;
+        uint32 closedStaleAfter;
     }
 
     struct Runtime {
@@ -87,8 +90,10 @@ contract StockHoursHook is BaseHook {
     uint24 public defaultClosedFee = 10_000;
     /// @notice Trading fee used when the feed is stale or unusable. 3%.
     uint24 public defaultStaleFee = 30_000;
-    /// @notice Age, in seconds, after which a feed is stale. Default is one hour.
+    /// @notice During the regular session, a readable feed older than this is stale. Default is one hour.
     uint32 public defaultStaleAfter = 1 hours;
+    /// @notice While the session is closed, a readable feed older than this is stale. Default is four days.
+    uint32 public defaultClosedStaleAfter = 4 days;
     /// @notice Ramp width in seconds. Zero disables the ramp.
     uint16 public defaultRampSeconds;
     /// @notice Oracle copied onto newly initialized pools. The zero address means "stale until configured".
@@ -108,11 +113,18 @@ contract StockHoursHook is BaseHook {
         uint24 closedFee,
         uint24 staleFee,
         uint32 staleAfter,
+        uint32 closedStaleAfter,
         uint16 rampSeconds,
         address oracle
     );
     event DefaultsUpdated(
-        uint24 baseFee, uint24 closedFee, uint24 staleFee, uint32 staleAfter, uint16 rampSeconds, address oracle
+        uint24 baseFee,
+        uint24 closedFee,
+        uint24 staleFee,
+        uint32 staleAfter,
+        uint32 closedStaleAfter,
+        uint16 rampSeconds,
+        address oracle
     );
     event HolidaySet(uint32 indexed yyyymmdd, uint8 kind);
     /// @notice Emitted on every swap. `regime` is the fee regime actually charged.
@@ -190,17 +202,19 @@ contract StockHoursHook is BaseHook {
         uint24 closedFee,
         uint24 staleFee,
         uint32 staleAfter,
+        uint32 closedStaleAfter,
         uint16 rampSeconds,
         address oracle
     ) external onlyOwner {
-        _validateFees(baseFee, closedFee, staleFee, staleAfter, rampSeconds);
+        _validateFees(baseFee, closedFee, staleFee, staleAfter, closedStaleAfter, rampSeconds);
         defaultBaseFee = baseFee;
         defaultClosedFee = closedFee;
         defaultStaleFee = staleFee;
         defaultStaleAfter = staleAfter;
+        defaultClosedStaleAfter = closedStaleAfter;
         defaultRampSeconds = rampSeconds;
         defaultOracle = oracle;
-        emit DefaultsUpdated(baseFee, closedFee, staleFee, staleAfter, rampSeconds, oracle);
+        emit DefaultsUpdated(baseFee, closedFee, staleFee, staleAfter, closedStaleAfter, rampSeconds, oracle);
     }
 
     /// @notice Set one pool's fees, staleness threshold, ramp, and oracle. Callable before or after initialization.
@@ -210,12 +224,13 @@ contract StockHoursHook is BaseHook {
         uint24 closedFee,
         uint24 staleFee,
         uint32 staleAfter,
+        uint32 closedStaleAfter,
         uint16 rampSeconds,
         address oracle
     ) external onlyOwner {
         if (address(key.hooks) != address(this)) revert HookMismatch();
-        _validateFees(baseFee, closedFee, staleFee, staleAfter, rampSeconds);
-        _writeConfig(key.toId(), baseFee, closedFee, staleFee, staleAfter, rampSeconds, oracle);
+        _validateFees(baseFee, closedFee, staleFee, staleAfter, closedStaleAfter, rampSeconds);
+        _writeConfig(key.toId(), baseFee, closedFee, staleFee, staleAfter, closedStaleAfter, rampSeconds, oracle);
     }
 
     /// @notice `kind` is 0 (normal session), 1 (closed all day), or 2 (early close at 13:00 America/New_York).
@@ -303,6 +318,7 @@ contract StockHoursHook is BaseHook {
                 defaultClosedFee,
                 defaultStaleFee,
                 defaultStaleAfter,
+                defaultClosedStaleAfter,
                 defaultRampSeconds,
                 defaultOracle
             );
@@ -332,11 +348,21 @@ contract StockHoursHook is BaseHook {
 
     function _quote(PoolId id, uint256 asOf) internal view returns (Status memory status) {
         PoolConfig memory cfg = _configs[id];
+        _fillClock(status, asOf, cfg.exists ? cfg.rampSeconds : 0);
+
+        (int256 price, uint256 updatedAt, bool ok) = _readOracle(cfg.exists ? cfg.oracle : address(0));
+        status.oracleOk = ok;
+        status.oraclePrice = ok ? price : int256(0);
+        status.oracleUpdatedAt = ok ? updatedAt : 0;
+        status.oracleAge = ok && updatedAt <= asOf ? asOf - updatedAt : type(uint256).max;
+        status.closedStaleAfter = cfg.exists ? cfg.closedStaleAfter : 0;
+        (status.regime, status.fee, status.feedStale) = _selectFee(cfg, status, !ok || updatedAt > asOf);
+    }
+
+    function _fillClock(Status memory status, uint256 asOf, uint16 ramp) internal view {
         NyseTime.NyStamp memory ny = NyseTime.toNewYork(asOf);
         uint8 kind = _dayKind(ny);
-        uint16 ramp = cfg.exists ? cfg.rampSeconds : 0;
         NyseTime.Session memory session = NyseTime.assess(ny, kind, ramp);
-
         status.dayKind = kind;
         status.weekday = ny.weekday;
         status.isDst = ny.isDst;
@@ -348,43 +374,31 @@ contract StockHoursHook is BaseHook {
         status.earlyClose = session.earlyClose;
         status.marketOpen = session.marketOpen;
         status.inRamp = session.inPreOpenRamp || session.inPostCloseRamp;
+    }
 
-        (int256 price, uint256 updatedAt, bool ok) = _readOracle(cfg.exists ? cfg.oracle : address(0));
-        status.oracleOk = ok;
-        status.oraclePrice = ok ? price : int256(0);
-        status.oracleUpdatedAt = ok ? updatedAt : 0;
-        status.oracleAge = ok && updatedAt <= asOf ? asOf - updatedAt : type(uint256).max;
+    /// @dev A failed read is stale in every session. A readable feed uses `staleAfter` while the market is
+    ///      open and `closedStaleAfter` otherwise. Age equal to the threshold is still fresh.
+    function _selectFee(PoolConfig memory cfg, Status memory status, bool invalid)
+        internal
+        pure
+        returns (Regime regime, uint24 fee, bool feedStale)
+    {
+        uint32 limit = status.marketOpen ? cfg.staleAfter : cfg.closedStaleAfter;
+        bool agedOut = cfg.exists && status.oracleAge > limit;
+        if (!cfg.exists) return (Regime.Stale, MAX_FEE, true);
+        if (invalid || agedOut) return (Regime.Stale, cfg.staleFee, true);
 
-        bool fresh = ok && updatedAt <= asOf && asOf - updatedAt <= (cfg.exists ? cfg.staleAfter : 0);
-        status.feedStale = !fresh;
-
-        if (!cfg.exists) {
-            // An unconfigured pool must not trade at a zero fee. Charge the ceiling.
-            status.regime = Regime.Stale;
-            status.fee = MAX_FEE;
-            status.feedStale = true;
-            return status;
-        }
-
-        if (!fresh) {
-            status.regime = Regime.Stale;
-            status.fee = cfg.staleFee;
-        } else if (session.marketOpen) {
-            status.regime = Regime.Open;
-            status.fee = cfg.baseFee;
-        } else if (session.inPreOpenRamp) {
-            uint256 secondsUntilOpen = uint256(session.openAt) - uint256(ny.secondsSinceMidnight);
+        if (status.marketOpen) return (Regime.Open, cfg.baseFee, false);
+        if (status.inRamp && status.secondsSinceMidnight < status.sessionOpen) {
+            uint256 secondsUntilOpen = uint256(status.sessionOpen) - uint256(status.secondsSinceMidnight);
             uint256 elapsed = uint256(cfg.rampSeconds) - secondsUntilOpen;
-            status.regime = Regime.Ramping;
-            status.fee = _lerp(cfg.closedFee, cfg.baseFee, elapsed, cfg.rampSeconds);
-        } else if (session.inPostCloseRamp) {
-            uint256 elapsed = uint256(ny.secondsSinceMidnight) - uint256(session.closeAt);
-            status.regime = Regime.Ramping;
-            status.fee = _lerp(cfg.baseFee, cfg.closedFee, elapsed, cfg.rampSeconds);
-        } else {
-            status.regime = Regime.Closed;
-            status.fee = cfg.closedFee;
+            return (Regime.Ramping, _lerp(cfg.closedFee, cfg.baseFee, elapsed, cfg.rampSeconds), false);
         }
+        if (status.inRamp) {
+            uint256 elapsed = uint256(status.secondsSinceMidnight) - uint256(status.sessionClose);
+            return (Regime.Ramping, _lerp(cfg.baseFee, cfg.closedFee, elapsed, cfg.rampSeconds), false);
+        }
+        return (Regime.Closed, cfg.closedFee, false);
     }
 
     function _recordRuntime(PoolId id, PoolKey calldata key, Status memory status) internal {
@@ -433,6 +447,7 @@ contract StockHoursHook is BaseHook {
         uint24 closedFee,
         uint24 staleFee,
         uint32 staleAfter,
+        uint32 closedStaleAfter,
         uint16 rampSeconds,
         address oracle
     ) internal {
@@ -442,9 +457,10 @@ contract StockHoursHook is BaseHook {
         cfg.staleFee = staleFee;
         cfg.rampSeconds = rampSeconds;
         cfg.staleAfter = staleAfter;
+        cfg.closedStaleAfter = closedStaleAfter;
         cfg.oracle = oracle;
         cfg.exists = true;
-        emit PoolConfigured(id, baseFee, closedFee, staleFee, staleAfter, rampSeconds, oracle);
+        emit PoolConfigured(id, baseFee, closedFee, staleFee, staleAfter, closedStaleAfter, rampSeconds, oracle);
     }
 
     function _seedCalendar() internal {
@@ -466,13 +482,18 @@ contract StockHoursHook is BaseHook {
         emit HolidaySet(yyyymmdd, kind);
     }
 
-    function _validateFees(uint24 baseFee, uint24 closedFee, uint24 staleFee, uint32 staleAfter, uint16 rampSeconds)
-        internal
-        pure
-    {
+    function _validateFees(
+        uint24 baseFee,
+        uint24 closedFee,
+        uint24 staleFee,
+        uint32 staleAfter,
+        uint32 closedStaleAfter,
+        uint16 rampSeconds
+    ) internal pure {
         if (baseFee > MAX_FEE || closedFee > MAX_FEE || staleFee > MAX_FEE) revert FeeOutOfBounds();
         if (baseFee > closedFee || closedFee > staleFee) revert FeeOrderInvalid();
         if (staleAfter < MIN_STALE_AFTER || staleAfter > MAX_STALE_AFTER) revert StaleAfterOutOfBounds();
+        if (closedStaleAfter < staleAfter || closedStaleAfter > MAX_STALE_AFTER) revert StaleAfterOutOfBounds();
         if (rampSeconds > MAX_RAMP_SECONDS) revert RampTooLong();
     }
 

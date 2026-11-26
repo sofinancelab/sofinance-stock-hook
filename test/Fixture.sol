@@ -42,7 +42,7 @@ contract Fixture is Test {
         modifyRouter = new PoolModifyLiquidityTest(manager);
         oracle = new MockPriceOracle();
         hook = _deployHook(address(this));
-        hook.setDefaults(3_000, 10_000, 30_000, 1 hours, 0, address(oracle));
+        hook.setDefaults(3_000, 10_000, 30_000, 1 hours, 4 days, 0, address(oracle));
     }
 
     function _deployHook(address owner_) internal returns (StockHoursHook deployed) {

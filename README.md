@@ -14,21 +14,24 @@ Fees are Uniswap units: hundredths of a bip. `3000` is 0.30%, `10000` is 1%, `10
 
 | Regime | When | Default fee |
 | --- | --- | --- |
-| Open | Regular session, feed fresh | 0.30% (`3000`) |
-| Closed | Session closed, feed still fresh | 1% (`10000`) |
-| Stale | Feed older than the threshold, missing, reverting, or returning a non-positive price | 3% (`30000`) |
+| Open | Regular session, feed newer than `staleAfter` | 0.30% (`3000`) |
+| Closed | Session closed, feed newer than `closedStaleAfter` | 1% (`10000`) |
+| Stale | Session: feed older than 1 hour. Closed hours: feed older than 4 days. Or the read failed | 3% (`30000`) |
 | Ramping | Optional. A linear blend between the closed fee and the base fee in a window around the bell | off (`0` seconds) |
 
-The stale regime wins over the session. A Friday close that is still the latest print on Monday morning is stale under the default one-hour threshold, so the pool charges 3%, not 0.30%. The closed fee applies when the market is closed and the print is still inside the threshold: about the first hour after the bell, or any time an off-hours update is newer than the threshold.
+Staleness is split by session. During the regular session, a readable feed older than `staleAfter` (default one hour) charges the stale fee. While the session is closed, the pool charges the closed fee unless the feed is older than `closedStaleAfter` (default four days, enough for a weekend plus a long holiday). Age equal to the threshold is still fresh. A failed read, an empty account, a non-positive price, a zero timestamp, or a timestamp in the future is always the stale fee, in either session.
 
-An optional ramp (owner-set, default off, max 30 minutes) blends the fee across the open and the close. It does not run on weekends or full holidays. A stale feed still wins during a ramp.
+Monday 09:30 is a regular session, so Friday's close (about 65 hours old) charges the stale fee at the open. Saturday and Sunday with that same print charge the closed fee, because 65 hours is inside four days.
+
+An optional ramp (owner-set, default off, max 30 minutes) blends the fee across the open and the close. It does not run on weekends or full holidays. The closed-hours staleness window applies during a ramp. A failed oracle read is still the stale fee during a ramp.
 
 A pool id that has never been configured quotes the 10% ceiling and the stale regime, so a missing config cannot quote a zero fee.
 
-Every fee, the staleness threshold, the ramp, and the oracle are set per pool by the hook owner. Bounds:
+Every fee, both staleness thresholds, the ramp, and the oracle are set per pool by the hook owner. Bounds:
 
 - `0 <= baseFee <= closedFee <= staleFee <= 100_000` (10%)
-- staleness threshold from 30 seconds to 14 days
+- `staleAfter` from 30 seconds to 14 days
+- `closedStaleAfter` from `staleAfter` through 14 days
 - ramp from 0 to 30 minutes
 
 Defaults apply to a pool the first time it is initialized, unless the owner already called `configurePool`. Changing the defaults does not rewrite a pool that already has a config.
@@ -45,7 +48,7 @@ Defaults apply to a pool the first time it is initialized, unless the owner alre
 
 The constructor seeds the NYSE holiday calendar for 2026 and 2027 (23 entries: full closes and the three early closes). The owner can replace any date with `setHoliday` / `setHolidays`, and can restore the seed with `seedDefaultCalendar`. Day kinds are `0` normal, `1` closed, `2` early close.
 
-The one-hour default is a product choice. From Friday 16:00 to Monday 09:30 is about 65.5 hours. A threshold above that would treat Friday's close as fresh at Monday's open and charge the base fee against that print. Do not raise it that far unless that is the intended behavior.
+`staleAfter` is only the regular-session window. Raising it above about 65 hours would charge the base fee at Monday's open against Friday's close. `closedStaleAfter` does not affect that open. It only decides when a closed session stops charging the closed fee and starts charging the stale fee.
 
 ## Oracle
 
@@ -105,12 +108,12 @@ forge snapshot --match-test test_snapshot_swapGas_hookVsPlain --snap .gas-snapsh
 
 | | Gas |
 | --- | ---: |
-| Hook, warm swap | 163,887 |
+| Hook, warm swap | 164,151 |
 | Static fee, warm swap | 120,099 |
-| Warm overhead | 43,788 |
-| Hook, first swap (writes regime and fee) | 211,989 |
+| Warm overhead | 44,052 |
+| Hook, first swap (writes regime and fee) | 212,253 |
 | Static fee, first swap | 143,195 |
-| Cold overhead | 68,794 |
+| Cold overhead | 69,058 |
 
 Both sides include the test router. A live Chainlink or Pyth staticcall costs more than the mock and was not measured on a fork. The hook runtime is about 14.7 KB, under the 24 KB limit.
 
@@ -143,7 +146,7 @@ Copy `.env.example` to `.env`.
 | `ORACLE_ADDRESS` | Optional. An `IPriceOracle`. If unset, the Base Sepolia script deploys `MockPriceOracle` and swaps use the stale fee until it is updated. |
 | `HOOK`, `CURRENCY0`, `CURRENCY1` | Configure and initialize. Currencies must already be sorted (`currency0 < currency1`). |
 | `TICK_SPACING`, `SQRT_PRICE_X96` | Optional. Default spacing 60, price 1:1. |
-| `BASE_FEE`, `CLOSED_FEE`, `STALE_FEE`, `STALE_AFTER`, `RAMP_SECONDS` | Optional. The defaults in the table above. |
+| `BASE_FEE`, `CLOSED_FEE`, `STALE_FEE`, `STALE_AFTER`, `CLOSED_STALE_AFTER`, `RAMP_SECONDS` | Optional. The defaults in the table above. `CLOSED_STALE_AFTER` defaults to 345600 (4 days). |
 
 Local Anvil (chain id 31337). The script uses Anvil's public default key and deploys a PoolManager, a mock oracle, and the mined hook:
 
@@ -166,13 +169,13 @@ forge script script/InitializePool.s.sol --rpc-url base_sepolia --broadcast
 
 1. State the problem in one sentence: the token trades tonight, the stock does not, and the oracle is still printing Friday's close.
 2. Run `forge test --match-test test_swap_chargesRegimeFee -vv` or `forge script script/Demo.s.sol --tc Demo -vv`.
-3. Point at three lines of output. Wednesday 17 June 2026 at 09:30, fresh feed: regime open, fee 3000, about 0.997 token out. Thanksgiving, fresh print: regime closed, fee 10000, about 0.990 out. Saturday night, feed two hours old: regime stale, fee 30000, about 0.970 out. The same swap size, less out as the fee rises.
+3. Point at the output. Wednesday 17 June 2026 at 09:30, fresh feed: regime open, fee 3000. Thanksgiving, fresh print: regime closed, fee 10000. Saturday night, feed two hours old: still regime closed, fee 10000. The same Saturday with a five-day-old feed: regime stale, fee 30000. The same swap size, less out as the fee rises.
 4. Show the last line: the oracle reverts and the swap still clears, at the stale fee.
 5. Open `getStatus` and `FeeApplied` in the source. That is the read an agent or an MCP tool uses. No mainnet deploy in the demo.
 
 ## Decisions still open
 
-- The 10% fee ceiling, the 0.30% / 1% / 3% defaults, and the one-hour staleness threshold are starting points. The Monday-open interaction above is the one to decide deliberately.
+- The 10% fee ceiling and the 0.30% / 1% / 3% defaults are starting points. The session window is one hour and the closed-hours window is four days.
 - The ramp is off. Turn it on per pool only if a jump at the bell is a problem.
 - Move `owner` to a multisig before a pool holds value. There is no timelock and no renounce.
 - The hook does not look at how far the print moved. A halt, a split, or a bad print inside the staleness window still charges the base fee during the session.

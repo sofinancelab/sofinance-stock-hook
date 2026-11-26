@@ -50,12 +50,13 @@ contract DemoSession is Script {
         require(address(hook) == predicted, "hook address mismatch");
 
         MockPriceOracle oracle = new MockPriceOracle();
-        hook.setDefaults(3_000, 10_000, 30_000, 1 hours, 0, address(oracle));
+        hook.setDefaults(3_000, 10_000, 30_000, 1 hours, 4 days, 0, address(oracle));
 
         PoolSwapTest swapRouter = new PoolSwapTest(manager);
         PoolModifyLiquidityTest modifyRouter = new PoolModifyLiquidityTest(manager);
         PoolKey memory openKey = _pool(manager, modifyRouter, swapRouter, hook);
         PoolKey memory holidayKey = _pool(manager, modifyRouter, swapRouter, hook);
+        PoolKey memory closedKey = _pool(manager, modifyRouter, swapRouter, hook);
         PoolKey memory staleKey = _pool(manager, modifyRouter, swapRouter, hook);
 
         console2.log("StockHoursHook", address(hook));
@@ -65,8 +66,18 @@ contract DemoSession is Script {
         console2.log("--- Thanksgiving 26 Nov 2026 10:00 America/New_York, fresh closing print ---");
         _show(hook, swapRouter, holidayKey, oracle, THANKSGIVING, true);
 
-        console2.log("--- Saturday night, feed two hours old ---");
-        _show(hook, swapRouter, staleKey, oracle, SATURDAY_NIGHT, false);
+        console2.log("--- Saturday night, feed two hours old: still the closed fee ---");
+        _show(hook, swapRouter, closedKey, oracle, SATURDAY_NIGHT, false);
+
+        console2.log("--- Same Saturday, feed five days old ---");
+        vm.warp(SATURDAY_NIGHT);
+        oracle.setRevert(false);
+        oracle.set(100e8, SATURDAY_NIGHT - 5 days);
+        StockHoursHook.Status memory aged = hook.getStatus(staleKey.toId());
+        console2.log("regime", uint8(aged.regime));
+        console2.log("fee", aged.fee);
+        BalanceDelta agedDelta = _swap(swapRouter, staleKey);
+        console2.log("amountOut", uint256(int256(agedDelta.amount1())));
 
         console2.log("--- Same Saturday, oracle reverts; the swap still clears ---");
         vm.warp(SATURDAY_NIGHT);
