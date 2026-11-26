@@ -3,4 +3,3 @@ out/
 broadcast/
 .env
 lcov.info
-.gas-snapshot

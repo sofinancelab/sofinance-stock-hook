@@ -128,6 +128,42 @@ contract SwapTest is Fixture {
         assertEq(_quote(hookKey), 3_000);
     }
 
+    /// @notice Gas of one swap through PoolManager, hook vs the same pool with no hook.
+    /// @dev Setup is not metered. Both pools charge 3000 (open session, fresh feed, ramp off).
+    ///      Each figure is `PoolSwapTest.swap` callee gas (`vm.lastCallGas`), the call that enters
+    ///      `PoolManager.unlock` and `PoolManager.swap`. Written to `snapshots/SwapTest.json`.
+    function test_snapshot_swapGas_hookVsPlain() public {
+        vm.pauseGasMetering();
+        PoolKey memory hookKey = _initHookPool();
+        PoolKey memory plainKey = _initStaticPool(3_000);
+        _fresh(OPEN);
+        assertEq(_quote(hookKey), 3_000);
+        vm.resumeGasMetering();
+
+        _swap(hookKey, SWAP_AMOUNT);
+        uint256 hookCold = vm.lastCallGas().gasTotalUsed;
+        _swap(plainKey, SWAP_AMOUNT);
+        uint256 plainCold = vm.lastCallGas().gasTotalUsed;
+        _swap(hookKey, SWAP_AMOUNT);
+        uint256 hookWarm = vm.lastCallGas().gasTotalUsed;
+        _swap(plainKey, SWAP_AMOUNT);
+        uint256 plainWarm = vm.lastCallGas().gasTotalUsed;
+
+        vm.snapshotValue("coldSwapHook", hookCold);
+        vm.snapshotValue("coldSwapPlain", plainCold);
+        vm.snapshotValue("warmSwapHook", hookWarm);
+        vm.snapshotValue("warmSwapPlain", plainWarm);
+        vm.snapshotValue("coldOverhead", hookCold - plainCold);
+        vm.snapshotValue("warmOverhead", hookWarm - plainWarm);
+
+        assertEq(hookCold, 211_989);
+        assertEq(plainCold, 143_195);
+        assertEq(hookWarm, 163_887);
+        assertEq(plainWarm, 120_099);
+        assertEq(hookWarm - plainWarm, 43_788);
+        assertEq(hookCold - plainCold, 68_794);
+    }
+
     function _quote(PoolKey memory key) private view returns (uint24 fee) {
         (, fee) = hook.quoteFee(key.toId());
     }

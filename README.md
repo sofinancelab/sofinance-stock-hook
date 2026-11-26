@@ -96,7 +96,12 @@ Ownership is a two-step transfer. There is no renounce. The owner should be a mu
 
 ## Gas
 
-Measured in `test/Swap.t.sol` with `vm.lastCallGas()`, on the second (warm) swap through `PoolSwapTest`. Same liquidity, same 1:1 price, same exact-in size. The hook pool is in the open regime at 0.30%. The comparison pool is a static 0.30% pool with no hook. Protocol fee is zero. The oracle is the mock, and the ramp is off.
+`test_snapshot_swapGas_hookVsPlain` meters one swap through `PoolSwapTest.swap` (`PoolManager.unlock` → `PoolManager.swap`). Setup is outside the metered region. Same liquidity, same 1:1 price, same exact-in size. The hook pool is in the open regime at 0.30%. The comparison pool is a static 0.30% pool with no hook. Protocol fee is zero. The oracle is the mock, and the ramp is off. The per-swap figures are locked in the test and written to `snapshots/SwapTest.json`. `.gas-snapshot` is the metered total of that test (all four swaps), not a single swap.
+
+```bash
+forge test --match-test test_snapshot_swapGas_hookVsPlain --gas-report
+forge snapshot --match-test test_snapshot_swapGas_hookVsPlain --snap .gas-snapshot
+```
 
 | | Gas |
 | --- | ---: |
