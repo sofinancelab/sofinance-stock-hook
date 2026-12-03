@@ -8,6 +8,31 @@ Built for [SoFinance](https://sofinancelab.xyz), a self-custodial same-stock LP 
 
 Keep this repository private until the owner decides otherwise.
 
+## What an agent can do
+
+Four pieces sit on the same hook:
+
+1. **MCP market orders.** `mcp/server.py` is a stdio JSON-RPC server. An agent can read the pool, send a market swap, rest a limit order, cancel the remainder, or claim filled output. The server uses `cast`. It accepts an unlocked Anvil account or `MCP_PRIVATE_KEY`, and it refuses chain ids 1 and 8453.
+2. **Market-hours limit orders.** A resting order fills only while the NYSE session is open and the price feed is fresh. A closed session or a stale oracle leaves the order untouched and the swap goes to the pool.
+3. **Same-stock LP collecting trading fees.** Two tokenized issuers of one stock, `tTSLAx` and `tTSLA`, share a pool. A market swap fills any better resting order first. The rest trades in the pool, and LPs collect trading fees on that remainder.
+4. **Dynamic fees and a keeper.** The trading fee is 0.30% while the session is open, 1% while it is closed, and 3% when the oracle is stale. A pool can also scale the open fee from realized volatility. `keeper/volatility_keeper.py` submits that number.
+
+```bash
+forge test
+forge build --sizes
+python3 keeper/test_volatility.py
+python3 mcp/test_server.py
+bash script/demo-agentic-markets.sh
+```
+
+`bash script/demo-agentic-markets.sh` boots local Anvil, deploys the hook, the volatility oracle, and the same-stock pool, runs the keeper, and drives two agents through the MCP server. It checks the closed 1% fee, the open priority fill, the higher volatility fee, and the stale 3% fee. It does not broadcast to a public network.
+
+The server reads `MCP_RPC_URL` and `MCP_DEPLOYMENT`. That file is what `script/DeployAgentDemo.s.sol` or `DeployBaseSepolia` writes. Each tool call can name an unlocked account. `MCP_PRIVATE_KEY` is the fallback, and the server does not print it. Allowed chain ids are 31337 and 84532.
+
+```bash
+MCP_RPC_URL=http://127.0.0.1:18548 MCP_DEPLOYMENT=deployments/anvil-demo.json python3 mcp/server.py
+```
+
 ## How a swap is priced
 
 Fees are Uniswap units: hundredths of a bip. `3000` is 0.30%, `10000` is 1%, `100000` is 10%.
@@ -285,8 +310,10 @@ git submodule update --init --recursive
 forge build
 forge test
 python3 keeper/test_volatility.py
+python3 mcp/test_server.py
 bash script/ci-anvil-volatility.sh
 bash script/ci-anvil-limit.sh
+bash script/demo-agentic-markets.sh
 ```
 
 Foundry 1.0 or newer, Solidity 0.8.26, Cancun. `ffi` is off. The suite is fork-free: it deploys `PoolManager` in the test and swaps through it.
@@ -299,7 +326,7 @@ The tests cover regime transitions, both 2026 DST boundaries, the 2026 and 2027 
 
 `DeployBaseSepolia`, `ConfigurePool`, and `InitializePool` revert unless the chain id is 84532. They use the official Uniswap v4 PoolManager on Base Sepolia, `0x05E73354cFDd6745C338b50BcFDfA3Aa6fA03408`, from the Base Sepolia row of the Uniswap v4 deployments page: <https://developers.uniswap.org/docs/protocols/v4/deployments>. The address is hardcoded. There is no environment override. No key in this repo is funded, and these commands are not meant to be run until one is. The tests do not broadcast to a public network.
 
-`DeployBaseSepolia` opens the demo pool from the owner key. The broadcaster is the constructor owner. It calls `setDefaults`, deploys two test tokens, calls `configurePool`, then calls `PoolManager.initialize` itself with `DYNAMIC_FEE_FLAG` (`0x800000`). `configurePool` has to come first: `afterInitialize` reverts `PoolNotRegistered` otherwise. A router or the PositionManager is `sender` inside `afterInitialize`, and that reverts `NotOwner`. No liquidity is added. When the script deploys the mock oracle, it pushes one test print after initialize. The hook has no other post-initialize setter. If `HOOK_OWNER` is a different address, `transferOwnership` is the last call. That address must `acceptOwnership` before it can change the pool. The pool already exists. Passing `HOOK_OWNER` as the constructor owner reverts `NotOwner` on `setDefaults`. The CREATE2 address is mined with the constructor owner, which is the broadcaster.
+`DeployBaseSepolia` opens the demo pool from the owner key. The broadcaster is the constructor owner. It calls `setDefaults`, deploys two test tokens, calls `configurePool`, deploys `VolatilityOracle`, authorizes the broadcaster as a keeper, calls `configureVolatility` (1% cap between 20% and 80% annualized) and stores a fresh 20% print, then calls `PoolManager.initialize` itself with `DYNAMIC_FEE_FLAG` (`0x800000`). `configurePool` has to come first: `afterInitialize` reverts `PoolNotRegistered` otherwise. A router or the PositionManager is `sender` inside `afterInitialize`, and that reverts `NotOwner`. No liquidity is added. When the script deploys the mock oracle, it pushes one test print after initialize. The hook has no other post-initialize setter. If `HOOK_OWNER` is a different address, `transferOwnership` is the last call. That address must `acceptOwnership` before it can change the pool. The pool already exists. Passing `HOOK_OWNER` as the constructor owner reverts `NotOwner` on `setDefaults`. The CREATE2 address is mined with the constructor owner, which is the broadcaster. The mined flags are `0x1088` (`afterInitialize`, `beforeSwap`, and `beforeSwapReturnDelta`). `LimitOrderBook` is linked into the hook, and its address is recorded in the deployment file.
 
 There is no official tokenized-stock test token on Base Sepolia, and a 6-decimal test USD does not fit this 18-decimal 1:1 pool. The script deploys `SoFinance Test Stock` (`tSTOCK`) and `SoFinance Test USD` (`tUSDC`). Both names are test-only.
 
@@ -376,6 +403,7 @@ src/StockHoursHook.sol            hook
 src/libraries/LimitOrderBook.sol  resting limit orders
 src/VolatilityOracle.sol          keeper-written realized volatility
 keeper/                           off-chain realized-volatility keeper
+mcp/                              stdio MCP server for agents
 src/libraries/NyseTime.sol        New York clock and session
 src/libraries/NyseHolidaySeed.sol 2026 and 2027 NYSE dates
 src/oracles/                      Chainlink, Pyth, mock
