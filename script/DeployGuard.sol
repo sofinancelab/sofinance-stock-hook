@@ -21,6 +21,7 @@ abstract contract DeployGuard is Script {
 
     error UnsupportedChain(uint256 chainId);
     error HookAddressMismatch(address predicted, address actual);
+    error BookNotLinked();
 
     function _requireBaseSepolia() internal view {
         if (block.chainid != CHAIN_BASE_SEPOLIA) revert UnsupportedChain(block.chainid);
@@ -41,5 +42,25 @@ abstract contract DeployGuard is Script {
         returns (StockHoursHook hook)
     {
         hook = HookCreate2.deploy(manager, owner, salt, predicted);
+    }
+
+    /// @dev The hook delegatecalls `LimitOrderBook`. The linked address sits behind `PUSH20` then `SWAP1`.
+    function _limitOrderBook(address hook) internal view returns (address book) {
+        bytes memory code = hook.code;
+        uint256 matches;
+        uint256 length = code.length;
+        for (uint256 i = 2; i + 22 <= length; ++i) {
+            if (code[i] != 0x73 || code[i + 21] != 0x90) continue;
+            address candidate;
+            uint256 at = i + 1;
+            assembly {
+                candidate := shr(96, mload(add(add(code, 32), at)))
+            }
+            if (candidate.code.length == 0) continue;
+            if (matches == 0) book = candidate;
+            else if (candidate != book) revert BookNotLinked();
+            ++matches;
+        }
+        if (matches == 0) revert BookNotLinked();
     }
 }
