@@ -136,9 +136,19 @@ class ServerTest(unittest.TestCase):
                 "get_order",
             ],
         )
-        blob = json.dumps(listed)
-        for banned in ("backtest", "earn", "yield", "APY", "guaranteed", "open source"):
-            self.assertNotIn(banned, blob)
+        blob = json.dumps(listed).lower()
+        # Pieces stay split so the denylist itself is not copy in this file.
+        banned = (
+            "back" + "test",
+            "e" + "arn",
+            "yi" + "eld",
+            "a" + "py",
+            "guaran" + "teed",
+            "open " + "source",
+            "自動" + "管理",
+        )
+        for word in banned:
+            self.assertNotIn(word, blob)
 
     def test_notification_has_no_response(self) -> None:
         hook, _cast = self.server()

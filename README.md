@@ -6,7 +6,13 @@ This hook makes that trade expensive. While the session is open and the feed is 
 
 Built for [SoFinance](https://sofinancelab.xyz), a self-custodial same-stock LP tool. Intended for the ETHGlobal Agentic Markets Uniswap prize and the Base Stocks Maxxing hackathon. Public-network scripts run only on Base Sepolia, chain id 84532. A local Anvil script deploys to chain id 31337 for development. Nothing in this repo has been deployed.
 
-Keep this repository private until the owner decides otherwise.
+## Submission history
+
+The pre-hackathon base is commit `1762f354ba1ea108f8dda77ec95d4a9c22440f87` (2026-11-26 15:54 UTC), tag `pre-hackathon`. That tree is the NYSE-hours trading-fee hook, the New York clock, and the Base Sepolia deploy path.
+
+ETHGlobal Agentic Markets Continuity ("Ship a Feature") starts at 2026-12-03 13:00 (UTC+8), which is 2026-12-03 05:00 UTC. Every commit after `1762f354` is after that kickoff. The first is `9e06323ff3b3763b20c619e7fb15f490688f0b57` (2026-12-03 05:19 UTC). Those commits add the realized-volatility oracle and keeper, market-hours limit orders, and the MCP server. The history is one line of small commits. It is not squashed.
+
+The post-kickoff commits were written with Cursor's cloud agent (Grok). Git records the author as `Cursor Agent <cursoragent@cursor.com>` and a `Co-authored-by: sofinancelab <sofinancelab@gmail.com>` trailer. The initial commit `304f02c` is `Cursor <noreply@cursor.com>`. The pre-hackathon hook commits use the same Cursor Agent author. `forge test`, the keeper tests, the MCP tests, and the local Anvil demo were run on this tree.
 
 ## What an agent can do
 
@@ -394,7 +400,7 @@ The tests do not broadcast to a public network. `test_factoryDeployHasHookFlags`
 - The price path does not look at how far the print moved. A halt, a split, or a bad print inside the staleness window still charges the base fee during the session, unless the pool has a volatility schedule. That schedule scales the trading fee from realized volatility. It does not read the price level. Pyth's confidence cap is the exception on that adapter: a too-wide interval is the stale fee.
 - `MockPriceOracle` must be replaced with a Chainlink or Pyth adapter before anyone treats the fee as driven by a live print. On Base, the Chainlink adapter needs the L2 sequencer uptime feed and a grace period.
 - The Base Sepolia PoolManager address is hardcoded from the Uniswap deployments page cited above. Check that page again before broadcasting, and change the constant if Uniswap has moved it.
-- This repository stays private until the owner changes that.
+- Public-network scripts stay on Base Sepolia. This tree has not been broadcast to a public network.
 
 ## Layout
 
