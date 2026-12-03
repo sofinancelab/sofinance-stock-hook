@@ -34,6 +34,30 @@ Every fee, both staleness thresholds, the ramp, and the oracle are set per pool 
 
 The owner registers a pool with `configurePool` before `initialize`. `afterInitialize` reverts unless the caller is the hook owner and the pool was already registered, so a registered pool cannot be initialized at someone else's starting price. `setDefaults` only publishes a template. It is not copied onto a pool, and an unregistered id does not read `defaultOracle`. That id quotes the 10% ceiling and the stale regime, so a missing registration cannot quote a zero fee. Changing the template does not rewrite a pool that already has a config.
 
+## Realized volatility
+
+A pool with no volatility schedule keeps the table above. `configureVolatility` opts one registered pool in. The schedule is four numbers:
+
+- `volatilityOracle`, an `IVolatilityOracle`. `address(0)` clears the schedule. The other three arguments must then be zero.
+- `volFeeCap`, the open-session trading fee at or above `volHighBps`. It must satisfy `baseFee <= volFeeCap < staleFee`, so the scaled fee stays strictly below the stale trading fee.
+- `volLowBps` and `volHighBps`, annualized realized volatility in basis points. `10_000` bps is 100%. This is not the Uniswap fee unit. `volHighBps` must be greater than `volLowBps`.
+
+A suggested stock schedule is low `2_000` (20%), high `8_000` (80%), cap `10_000` (1.00%). On an open session with a fresh price and a fresh volatility read:
+
+```
+vol <= volLowBps   -> baseFee
+vol >= volHighBps  -> volFeeCap
+otherwise          -> baseFee + (volFeeCap - baseFee) * (vol - volLowBps) / (volHighBps - volLowBps)
+```
+
+While the session is closed, or during the post-close ramp, the trading fee is the greater of that scaled fee and the fee the clock would already charge. A calm print does not lower the closed trading fee. A hot print can raise it, up to `volFeeCap`.
+
+If the volatility read is missing, reverts, returns a dirty word, or `isStale` is true, the pool charges its stale trading fee in every session, including the weekend. Age equal to the oracle's `maxStaleAge` is still fresh. The default window is one hour. A pool that has opted in and has not yet received a keeper write charges the stale trading fee. That is the same fail-closed rule as a price feed that cannot be read.
+
+A stale price feed still wins. The hook does not call the volatility oracle on that path. LPs collect the trading fee through the normal Uniswap fee accounting. The hook does not take a fee of its own.
+
+`VolatilityOracle` stores one keeper write per pool id: `volatilityBps` (`uint24`) and `updatedAt` (`uint40`). The owner authorizes keepers. A keeper may write one pool or a batch. A value above `100_000` bps (1000%) is rejected. Reads never revert. An unset pool returns `isStale = true`. Editing `configurePool` after a schedule is set keeps the schedule, and reverts if the new base or stale fee would leave `volFeeCap` outside `baseFee <= volFeeCap < staleFee`.
+
 ## Market hours
 
 `NyseTime` converts a unix timestamp to America/New_York without an external timezone oracle.
@@ -78,6 +102,11 @@ swap
             clock (NyseTime + holiday map)
             staticcall IPriceOracle
             fee = open | closed | ramp | stale
+            if a volatility schedule is set and the price is fresh:
+                staticcall IVolatilityOracle
+                stale vol -> stale trading fee
+                open -> scaled fee
+                closed or ramp -> max(clock fee, scaled fee)
             updateDynamicLPFee when the fee changed
             return fee | OVERRIDE_FEE_FLAG
 ```
@@ -94,7 +123,8 @@ The address is mined so the lowest 14 bits are `AFTER_INITIALIZE | BEFORE_SWAP` 
 View functions, for a UI or an off-chain adapter:
 
 - `isRegistered(poolId)` is true after `configurePool` has registered that id.
-- `getPoolConfig(poolId)` returns the pool config. `staleAfter` is the per-feed open-session staleness threshold, set from that feed's heartbeat. `closedStaleThreshold` is the closed-hours age cap.
+- `getPoolConfig(poolId)` returns the pool config. `staleAfter` is the per-feed open-session staleness threshold, set from that feed's heartbeat. `closedStaleThreshold` is the closed-hours age cap. `volEnabled` is false until `configureVolatility`. The volatility fields are zero when it is false.
+- `configureVolatility(key, volatilityOracle, volFeeCap, volLowBps, volHighBps)` sets or clears that pool's schedule. The pool must already be registered.
 - `quoteFee(poolId)` returns the regime and the fee at `block.timestamp`.
 - `getStatus(poolId)` returns the regime, the fee, whether the session is open, whether the feed is stale, the New York date, and the oracle observation.
 - `getStatusAt(poolId, timestamp)` uses `timestamp` for the clock and for the age of the feed. The oracle observation is the current one. A past timestamp does not replay a historical price. Age is `timestamp - updatedAt` when the observation is not after `timestamp`, and the maximum otherwise.
@@ -114,6 +144,11 @@ interface IStockHoursHook {
         uint32 closedStaleThreshold;
         bool exists;
         address oracle;
+        bool volEnabled;
+        address volatilityOracle;
+        uint24 volFeeCap;
+        uint24 volLowBps;
+        uint24 volHighBps;
     }
 
     function isRegistered(bytes32 poolId) external view returns (bool);
@@ -125,6 +160,9 @@ interface IStockHoursHook {
     event PoolRegistered(bytes32 indexed poolId, address oracle);
     event FeeApplied(bytes32 indexed poolId, uint8 regime, bool feedStale);
     event RegimeChanged(bytes32 indexed poolId, uint8 previousRegime, uint8 newRegime, uint24 fee);
+    event VolatilityConfigUpdated(
+        bytes32 indexed poolId, address volatilityOracle, uint24 volFeeCap, uint24 volLowBps, uint24 volHighBps
+    );
     event PoolConfigured(
         bytes32 indexed poolId,
         uint24 baseFee,
@@ -138,7 +176,9 @@ interface IStockHoursHook {
 }
 ```
 
-Events: `PoolRegistered`, `FeeApplied`, `RegimeChanged`, `PoolInitialized`, `PoolConfigured`, `DefaultsUpdated`, `HolidaySet`, `OwnershipTransferStarted`, `OwnershipTransferred`.
+Events: `PoolRegistered`, `FeeApplied`, `RegimeChanged`, `VolatilityConfigUpdated`, `PoolInitialized`, `PoolConfigured`, `DefaultsUpdated`, `HolidaySet`, `OwnershipTransferStarted`, `OwnershipTransferred`.
+
+`VolatilityConfigUpdated` is emitted when a pool's volatility schedule is set or cleared.
 
 - `PoolRegistered` once per pool id, with the oracle registered for that pool.
 - `FeeApplied` on every swap: pool, regime, and whether the feed is stale. The charged fee is the v4 `Swap` event's fee field. Whether the session is open is `describeClock`.
@@ -162,22 +202,32 @@ Before is commit `04cf68cc`. After is this tree. The plain pool did not change. 
 
 | | Before, same tx | After, same tx | Saved |
 | --- | ---: | ---: | ---: |
-| Hook, first swap (writes regime and fee) | 212,275 | 182,295 | 29,980 |
+| Hook, first swap (writes regime and fee) | 212,275 | 182,437 | 29,838 |
 | Static fee, first swap | 143,207 | 143,207 | 0 |
-| First-swap overhead | 69,068 | 39,088 | 29,980 |
-| Hook, repeat swap | 164,173 | 151,313 | 12,860 |
+| First-swap overhead | 69,068 | 39,230 | 29,838 |
+| Hook, repeat swap | 164,173 | 151,455 | 12,718 |
 | Static fee, repeat swap | 120,111 | 120,111 | 0 |
-| Repeat overhead | 44,062 | 31,202 | 12,860 |
+| Repeat overhead | 44,062 | 31,344 | 12,718 |
 
-`updateDynamicLPFee` runs only when the quoted fee changed. That was already the case. It still runs on the first swap, on a regime change, on a post-close ramp step, and on the first swap after the owner edits the fee of the current regime.
+`updateDynamicLPFee` runs only when the quoted fee changed. That was already the case. It still runs on the first swap, on a regime change, on a post-close ramp step, on a step of the volatility scale, and on the first swap after the owner edits the fee of the current regime.
+
+The no-oracle path checks one flag in the oracle's existing storage word and does not read the volatility schedule. That check is 142 gas on both the first and the repeat swap. The plain pool is unchanged, so the overhead rose by the same 142.
 
 **Chainlink adapter, same transaction.** `test_snapshot_swapGas_chainlink` is the same meter with `ChainlinkOracleAdapter`: sequencer up, past the grace period, fresh equity print, open regime at 0.30%. The first swap writes the stored fee.
 
 | | After, same tx |
 | --- | ---: |
-| Chainlink, first swap | 204,493 |
-| Chainlink, repeat swap | 173,511 |
+| Chainlink, first swap | 204,635 |
+| Chainlink, repeat swap | 173,653 |
 | Repeat overhead vs the mock hook | 22,198 |
+
+**Volatility oracle, same transaction.** `test_snapshot_swapGas_volatility` is the same meter with a fresh `VolatilityOracle` and realized vol inside the linear span (fee 6,500). The comparison row is the same hook with no schedule, swapped in that test.
+
+| | After, same tx |
+| --- | ---: |
+| Volatility, first swap | 194,090 |
+| Volatility, repeat swap | 163,108 |
+| Repeat overhead vs the no-oracle hook | 11,641 |
 
 **Separate transactions.** Foundry 1.10's `vm.cool` marks a direct `SLOAD` cold and does not make the next external call cold, so it cannot measure this. `script/MeasureGas.s.sol` broadcasts each swap as its own Anvil transaction (chain id 31337 only). The router is the transaction target, so it starts warm. The PoolManager, hook, oracle, and tokens start cold. `gasUsed` is the receipt. Execution is `gasUsed` minus 21,000 and the calldata cost (4 per zero byte, 16 per non-zero byte).
 
@@ -199,7 +249,7 @@ forge script script/MeasureGas.s.sol --rpc-url anvil --broadcast
 
 On that meter the later mock hook is 31,208 of `gasUsed` above the later static pool (30,992 of execution). The Chainlink later transaction is 173,764 `gasUsed`: 22,186 above the mock later transaction and 53,394 above the static later transaction.
 
-Both forge figures include the test router. The hook runtime is 15,009 bytes (`forge inspect src/StockHoursHook.sol:StockHoursHook deployedBytecode`), under the 24 KB limit. It was 15,240 bytes at `04cf68cc`.
+Both forge figures include the test router. The separate-transaction table above is the previous Anvil meter and was not re-run. The same-transaction no-oracle path is 142 gas higher. The hook runtime is 17,934 bytes (`forge inspect src/StockHoursHook.sol:StockHoursHook deployedBytecode`), under the 24 KB limit. It was 15,009 bytes before the volatility schedule.
 
 ## Tests
 
@@ -284,7 +334,7 @@ The tests do not broadcast to a public network. `test_factoryDeployHasHookFlags`
 - The 10% fee ceiling and the 0.30% / 1% / 3% defaults are starting points. The session window is one hour and the closed-hours window is four days.
 - The ramp is off. Turn it on per pool only if a jump at the bell is a problem.
 - Move `owner` to a multisig before a pool holds value. There is no renounce. Whether to add a fee timelock, a per-change cap, both, or neither is listed in `DESIGN.md`. The owner picks before mainnet.
-- The hook does not look at how far the print moved. A halt, a split, or a bad print inside the staleness window still charges the base fee during the session. Pyth's confidence cap is the exception on that adapter: a too-wide interval is the stale fee.
+- The price path does not look at how far the print moved. A halt, a split, or a bad print inside the staleness window still charges the base fee during the session, unless the pool has a volatility schedule. That schedule scales the trading fee from realized volatility. It does not read the price level. Pyth's confidence cap is the exception on that adapter: a too-wide interval is the stale fee.
 - `MockPriceOracle` must be replaced with a Chainlink or Pyth adapter before anyone treats the fee as driven by a live print. On Base, the Chainlink adapter needs the L2 sequencer uptime feed and a grace period.
 - The Base Sepolia PoolManager address is hardcoded from the Uniswap deployments page cited above. Check that page again before broadcasting, and change the constant if Uniswap has moved it.
 - This repository stays private until the owner changes that.
@@ -293,11 +343,12 @@ The tests do not broadcast to a public network. `test_factoryDeployHasHookFlags`
 
 ```
 src/StockHoursHook.sol            hook
+src/VolatilityOracle.sol          keeper-written realized volatility
 src/libraries/NyseTime.sol        New York clock and session
 src/libraries/NyseHolidaySeed.sol 2026 and 2027 NYSE dates
 src/oracles/                      Chainlink, Pyth, mock
 script/                           Anvil, Base Sepolia, demo
-test/                             clock, hook, oracles, swaps
+test/                             clock, hook, volatility, oracles, swaps
 ```
 
 Pinned dependencies, ABI-compatible with the v4 PoolManager deployed on Base Sepolia:

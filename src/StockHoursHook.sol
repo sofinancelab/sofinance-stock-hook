@@ -10,6 +10,7 @@ import {BeforeSwapDelta, BeforeSwapDeltaLibrary} from "@uniswap/v4-core/src/type
 import {IPoolManager} from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
 
 import {IPriceOracle} from "./interfaces/IPriceOracle.sol";
+import {IVolatilityOracle} from "./interfaces/IVolatilityOracle.sol";
 import {NyseHolidaySeed} from "./libraries/NyseHolidaySeed.sol";
 import {NyseTime} from "./libraries/NyseTime.sol";
 
@@ -19,6 +20,12 @@ import {NyseTime} from "./libraries/NyseTime.sol";
 ///      base trading fee. While the session is closed, it charges the closed trading fee unless the feed is older
 ///      than `closedStaleThreshold`. A feed that cannot be read is always the stale trading fee. A swap is never reverted
 ///      because the oracle is down.
+///
+///      A pool with no volatility oracle keeps those rules. When the owner sets one, a fresh realized-volatility
+///      reading scales the open-session trading fee from the base fee up to `volFeeCap` (strictly below the stale
+///      trading fee). While the session is closed or in the post-close ramp, the trading fee is the greater of that
+///      scaled fee and the fee the clock would already charge, so the closed-session trading fee is never lowered.
+///      A volatility read that is missing or stale charges the stale trading fee. LPs collect that trading fee.
 ///
 ///      Callbacks: `afterInitialize` (reject a pool the owner has not pre-registered) and `beforeSwap` (override the
 ///      LP fee for that swap). The fee override is `fee | LPFeeLibrary.OVERRIDE_FEE_FLAG`, which PoolManager applies
@@ -33,8 +40,11 @@ contract StockHoursHook is BaseHook {
     uint32 public constant MAX_STALE_AFTER = 14 days;
     uint16 public constant MAX_RAMP_SECONDS = 30 minutes;
 
-    /// @dev Gas forwarded to the oracle. A feed that runs away is treated as stale instead of failing the swap.
+    /// @dev Gas forwarded to the price oracle. A feed that runs away is treated as stale instead of failing the swap.
     uint256 public constant ORACLE_GAS_LIMIT = 150_000;
+
+    /// @dev Gas forwarded to the volatility oracle. Unused gas is returned. A runaway call is the stale trading fee.
+    uint256 public constant VOL_ORACLE_GAS_LIMIT = 50_000;
 
     /// @dev `RegimeChanged.previousRegime` uses this when the pool has not reported a regime yet.
     uint8 public constant NO_REGIME = 255;
@@ -57,11 +67,22 @@ contract StockHoursHook is BaseHook {
         uint32 closedStaleThreshold;
         bool exists;
         address oracle;
+        /// @notice True when this pool scales its trading fee from realized volatility.
+        bool volEnabled;
+        address volatilityOracle;
+        /// @notice Open-session trading fee at or above `volHighBps`. Strictly below `staleFee`.
+        uint24 volFeeCap;
+        /// @notice Annualized volatility, in basis points, at or below which the open fee stays `baseFee`.
+        uint24 volLowBps;
+        /// @notice Annualized volatility, in basis points, at or above which the open fee is `volFeeCap`.
+        uint24 volHighBps;
     }
 
     /// @dev Slot 0 holds the fee template plus the last quoted fee and regime. Those two used to sit in
     ///      their own mapping. `regimePlusOne` is 0 until the first swap, then `regime + 1`.
     ///      `getPoolConfig` does not return `lastFee` or `regimePlusOne`.
+    ///      `volEnabled` shares the oracle's slot. The schedule itself lives in `_volConfigs`, so a pool
+    ///      that has not opted in does not pay an extra storage read on the swap path.
     struct PoolStorage {
         uint24 baseFee;
         uint24 closedFee;
@@ -73,6 +94,15 @@ contract StockHoursHook is BaseHook {
         uint24 lastFee;
         uint8 regimePlusOne;
         address oracle;
+        bool volEnabled;
+    }
+
+    /// @dev One slot: the oracle address plus the fee schedule. Loaded only when `volEnabled` is set.
+    struct VolConfig {
+        address oracle;
+        uint24 volFeeCap;
+        uint24 volLowBps;
+        uint24 volHighBps;
     }
 
     /// @notice Clock plus the fee a swap at `asOf` would be charged. Built for indexers and a later MCP tool.
@@ -96,6 +126,12 @@ contract StockHoursHook is BaseHook {
         uint256 oracleUpdatedAt;
         uint256 oracleAge;
         uint32 closedStaleThreshold;
+        /// @notice True when the pool has a volatility schedule. The oracle is not read when `feedStale` is already set.
+        bool volEnabled;
+        /// @notice True when the price feed was usable and the volatility read was missing or stale.
+        bool volStale;
+        /// @notice Annualized volatility in basis points from the last read. 0 when the pool has no schedule or the read failed.
+        uint24 volatilityBps;
     }
 
     /// @notice Published open-session fee template. Not applied to a pool. 0.30%.
@@ -117,6 +153,7 @@ contract StockHoursHook is BaseHook {
     address public pendingOwner;
 
     mapping(PoolId id => PoolStorage config) internal _configs;
+    mapping(PoolId id => VolConfig config) internal _volConfigs;
     mapping(uint32 yyyymmdd => uint8 kind) public dayKindOf;
 
     event PoolInitialized(PoolId indexed poolId);
@@ -147,6 +184,10 @@ contract StockHoursHook is BaseHook {
     event FeeApplied(PoolId indexed poolId, uint8 regime, bool feedStale);
     /// @notice Emitted when the charged regime changes. `previousRegime == NO_REGIME` on the first observation.
     event RegimeChanged(PoolId indexed poolId, uint8 previousRegime, uint8 newRegime, uint24 fee);
+    /// @notice Volatility schedule for one pool. A zero oracle clears it and the pool keeps the clock-only trading fee.
+    event VolatilityConfigUpdated(
+        PoolId indexed poolId, address volatilityOracle, uint24 volFeeCap, uint24 volLowBps, uint24 volHighBps
+    );
     event OwnershipTransferStarted(address indexed previousOwner, address indexed newOwner);
     event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
 
@@ -164,6 +205,10 @@ contract StockHoursHook is BaseHook {
     error NotDynamicFeePool();
     /// @notice `initialize` was called for a pool the owner has not passed to `configurePool`.
     error PoolNotRegistered();
+    /// @notice `volFeeCap` is below the base trading fee or is not strictly below the stale trading fee.
+    error VolFeeOutOfBounds();
+    /// @notice The volatility schedule has no span, or a clear was sent with a non-zero schedule.
+    error VolScheduleInvalid();
 
     modifier onlyOwner() {
         if (msg.sender != owner) revert NotOwner();
@@ -249,6 +294,40 @@ contract StockHoursHook is BaseHook {
         _writeConfig(key.toId(), baseFee, closedFee, staleFee, staleAfter, closedStaleThreshold, rampSeconds, oracle);
     }
 
+    /// @notice Set or clear one pool's realized-volatility trading fee.
+    /// @dev `volatilityOracle == address(0)` clears the schedule. The other arguments must then be zero.
+    ///      Otherwise `baseFee <= volFeeCap < staleFee` and `volHighBps > volLowBps`. Volatility is annualized
+    ///      basis points (10_000 bps is 100%), not the Uniswap fee unit. The pool must already be registered.
+    ///      Clearing or replacing the schedule does not change the price oracle or the clock fees.
+    function configureVolatility(
+        PoolKey calldata key,
+        address volatilityOracle,
+        uint24 volFeeCap,
+        uint24 volLowBps,
+        uint24 volHighBps
+    ) external onlyOwner {
+        if (address(key.hooks) != address(this)) revert HookMismatch();
+        PoolId id = key.toId();
+        PoolStorage storage cfg = _configs[id];
+        if (!cfg.exists) revert PoolNotRegistered();
+
+        if (volatilityOracle == address(0)) {
+            if (volFeeCap != 0 || volLowBps != 0 || volHighBps != 0) revert VolScheduleInvalid();
+            cfg.volEnabled = false;
+            delete _volConfigs[id];
+            emit VolatilityConfigUpdated(id, address(0), 0, 0, 0);
+            return;
+        }
+
+        if (volFeeCap < cfg.baseFee || volFeeCap >= cfg.staleFee) revert VolFeeOutOfBounds();
+        if (volHighBps <= volLowBps) revert VolScheduleInvalid();
+
+        cfg.volEnabled = true;
+        _volConfigs[id] =
+            VolConfig({oracle: volatilityOracle, volFeeCap: volFeeCap, volLowBps: volLowBps, volHighBps: volHighBps});
+        emit VolatilityConfigUpdated(id, volatilityOracle, volFeeCap, volLowBps, volHighBps);
+    }
+
     /// @notice `kind` is 0 (normal session), 1 (closed all day), or 2 (early close at 13:00 America/New_York).
     function setHoliday(uint32 yyyymmdd, uint8 kind) external onlyOwner {
         _setHoliday(yyyymmdd, kind);
@@ -282,6 +361,13 @@ contract StockHoursHook is BaseHook {
         config.closedStaleThreshold = stored.closedStaleThreshold;
         config.exists = stored.exists;
         config.oracle = stored.oracle;
+        config.volEnabled = stored.volEnabled;
+        if (!stored.volEnabled) return config;
+        VolConfig storage vol = _volConfigs[id];
+        config.volatilityOracle = vol.oracle;
+        config.volFeeCap = vol.volFeeCap;
+        config.volLowBps = vol.volLowBps;
+        config.volHighBps = vol.volHighBps;
     }
 
     /// @notice True once the owner has registered `id` with `configurePool`.
@@ -385,6 +471,9 @@ contract StockHoursHook is BaseHook {
         status.oracleAge = ok && updatedAt <= asOf ? asOf - updatedAt : type(uint256).max;
         status.closedStaleThreshold = cfg.exists ? cfg.closedStaleThreshold : 0;
         (status.regime, status.fee, status.feedStale) = _selectFee(cfg, status, !ok || updatedAt > asOf);
+        // Price-feed failure already charges the stale trading fee. Skip the second oracle.
+        status.volEnabled = cfg.volEnabled;
+        if (cfg.volEnabled && !status.feedStale) _applyVolatility(id, cfg, status);
     }
 
     function _fillClock(Status memory status, uint256 asOf, uint16 ramp) internal view {
@@ -458,6 +547,59 @@ contract StockHoursHook is BaseHook {
         ok = true;
     }
 
+    /// @dev A missing or stale volatility read charges `staleFee`. A fresh read scales the open trading fee from
+    ///      `baseFee` to `volFeeCap`. Closed hours and the post-close ramp keep the higher of that and the clock fee.
+    function _applyVolatility(PoolId id, PoolStorage memory cfg, Status memory status) internal view {
+        VolConfig memory vol = _volConfigs[id];
+        (uint24 volBps, bool volStale) = _readVolatility(vol.oracle, id);
+        status.volatilityBps = volBps;
+        if (volStale) {
+            status.volStale = true;
+            status.regime = Regime.Stale;
+            status.fee = cfg.staleFee;
+            return;
+        }
+        uint24 scaled = _scaleVolFee(cfg.baseFee, vol.volFeeCap, vol.volLowBps, vol.volHighBps, volBps);
+        if (status.marketOpen) {
+            status.fee = scaled;
+            return;
+        }
+        if (scaled > status.fee) status.fee = scaled;
+    }
+
+    /// @dev A static call with a gas stipend. Short or failed return data, a dirty word, a zero timestamp,
+    ///      a future timestamp, or `isStale` all count as stale. The stored bps is returned when it fits.
+    function _readVolatility(address oracle, PoolId id) internal view returns (uint24 volatilityBps, bool isStale) {
+        if (oracle == address(0)) return (0, true);
+        (bool success, bytes memory data) =
+            oracle.staticcall{gas: VOL_ORACLE_GAS_LIMIT}(abi.encodeCall(IVolatilityOracle.getVolatility, (id)));
+        if (!success || data.length < 96) return (0, true);
+        uint256 rawBps;
+        uint256 updatedAt;
+        uint256 staleWord;
+        assembly ("memory-safe") {
+            rawBps := mload(add(data, 32))
+            updatedAt := mload(add(data, 64))
+            staleWord := mload(add(data, 96))
+        }
+        if (rawBps > type(uint24).max || updatedAt > type(uint40).max) return (0, true);
+        volatilityBps = uint24(rawBps);
+        if (updatedAt == 0 || updatedAt > block.timestamp || staleWord != 0) return (volatilityBps, true);
+    }
+
+    /// @dev Linear from `baseFee` at `low` to `cap` at `high`. Broken schedules return `baseFee` and do not revert.
+    function _scaleVolFee(uint24 baseFee, uint24 cap, uint24 low, uint24 high, uint24 vol)
+        internal
+        pure
+        returns (uint24)
+    {
+        if (high <= low || cap <= baseFee || vol <= low) return baseFee;
+        if (vol >= high) return cap;
+        uint256 span = uint256(high) - uint256(low);
+        uint256 rise = uint256(cap) - uint256(baseFee);
+        return uint24(uint256(baseFee) + (rise * (uint256(vol) - uint256(low))) / span);
+    }
+
     function _dayKind(NyseTime.NyStamp memory ny) internal view returns (uint8) {
         if (ny.weekday == 0 || ny.weekday == 6) return NyseTime.DAY_NORMAL;
         return dayKindOf[ny.yyyymmdd];
@@ -483,6 +625,10 @@ contract StockHoursHook is BaseHook {
         cfg.closedStaleThreshold = closedStaleThreshold;
         cfg.oracle = oracle;
         cfg.exists = true;
+        if (cfg.volEnabled) {
+            uint24 cap = _volConfigs[id].volFeeCap;
+            if (cap < baseFee || cap >= staleFee) revert VolFeeOutOfBounds();
+        }
         emit PoolConfigured(id, baseFee, closedFee, staleFee, staleAfter, closedStaleThreshold, rampSeconds, oracle);
     }
 

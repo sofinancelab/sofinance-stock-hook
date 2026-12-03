@@ -11,6 +11,7 @@ import {StateLibrary} from "@uniswap/v4-core/src/libraries/StateLibrary.sol";
 
 import {ChainlinkOracleAdapter} from "../src/oracles/ChainlinkOracleAdapter.sol";
 import {StockHoursHook} from "../src/StockHoursHook.sol";
+import {VolatilityOracle} from "../src/VolatilityOracle.sol";
 import {Fixture} from "./Fixture.sol";
 import {MockAggregator} from "./mocks/FeedMocks.sol";
 
@@ -178,12 +179,12 @@ contract SwapTest is Fixture {
         vm.snapshotValue("coldOverhead", hookCold - plainCold);
         vm.snapshotValue("warmOverhead", hookWarm - plainWarm);
 
-        assertEq(hookCold, 182_295);
+        assertEq(hookCold, 182_437);
         assertEq(plainCold, 143_207);
-        assertEq(hookWarm, 151_313);
+        assertEq(hookWarm, 151_455);
         assertEq(plainWarm, 120_111);
-        assertEq(hookWarm - plainWarm, 31_202);
-        assertEq(hookCold - plainCold, 39_088);
+        assertEq(hookWarm - plainWarm, 31_344);
+        assertEq(hookCold - plainCold, 39_230);
     }
 
     /// @notice Same-transaction Chainlink adapter path. Setup matches the mock snapshot: the first
@@ -209,8 +210,56 @@ contract SwapTest is Fixture {
 
         vm.snapshotValue("chainlinkFirst", linkFirst);
         vm.snapshotValue("chainlinkWarm", linkWarm);
-        assertEq(linkFirst, 204_493);
-        assertEq(linkWarm, 173_511);
+        assertEq(linkFirst, 204_635);
+        assertEq(linkWarm, 173_653);
+    }
+
+    /// @notice Same-transaction cost of a pool that reads a fresh volatility oracle.
+    /// @dev The comparison pool is the same hook with no volatility schedule, so the delta is the
+    ///      extra storage word and the staticcall. Realized vol is inside the linear span, so the
+    ///      scale runs. Pins are the optimized build.
+    function test_snapshot_swapGas_volatility() public {
+        vm.pauseGasMetering();
+        VolatilityOracle vol = new VolatilityOracle(address(this));
+        vol.setKeeper(address(this), true);
+        PoolKey memory hookKey = _initHookPool();
+        PoolKey memory volKey = _initHookPool();
+        hook.configureVolatility(volKey, address(vol), 10_000, 2_000, 8_000);
+        _fresh(OPEN);
+        vol.updateVolatility(volKey.toId(), 5_000);
+        assertEq(_quote(hookKey), 3_000);
+        assertEq(_quote(volKey), 6_500);
+        vm.resumeGasMetering();
+
+        _swap(hookKey, SWAP_AMOUNT);
+        uint256 hookFirst = vm.lastCallGas().gasTotalUsed;
+        _swap(volKey, SWAP_AMOUNT);
+        uint256 volFirst = vm.lastCallGas().gasTotalUsed;
+        _swap(hookKey, SWAP_AMOUNT);
+        uint256 hookWarm = vm.lastCallGas().gasTotalUsed;
+        _swap(volKey, SWAP_AMOUNT);
+        uint256 volWarm = vm.lastCallGas().gasTotalUsed;
+
+        console2.log("same-tx vol first");
+        console2.log(volFirst);
+        console2.log("same-tx vol repeat");
+        console2.log(volWarm);
+        console2.log("same-tx no-vol repeat");
+        console2.log(hookWarm);
+        console2.log("vol repeat overhead");
+        console2.log(volWarm - hookWarm);
+        console2.log("same-tx no-vol first");
+        console2.log(hookFirst);
+
+        if (vm.isContext(VmSafe.ForgeContext.Coverage)) return;
+
+        vm.snapshotValue("volFirst", volFirst);
+        vm.snapshotValue("volWarm", volWarm);
+        vm.snapshotValue("volWarmOverhead", volWarm - hookWarm);
+        assertEq(volFirst, 194_090);
+        assertEq(volWarm, 163_108);
+        assertEq(volWarm - hookWarm, 11_641);
+        assertEq(volFirst - hookFirst, 11_641);
     }
 
     function _initChainlinkPool() internal returns (PoolKey memory key) {
