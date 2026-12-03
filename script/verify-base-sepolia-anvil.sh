@@ -100,8 +100,8 @@ def call(address, sig, *args):
     return subprocess.check_output(cmd, text=True).strip()
 
 hook = doc["hook"]
-if int(hook, 16) & 0x3FFF != 0x1080:
-    raise SystemExit(f"hook {hook} is missing the 0x1080 flags")
+if int(hook, 16) & 0x3FFF != 0x1088:
+    raise SystemExit(f"hook {hook} is missing the 0x1088 flags")
 pool_id = doc["poolId"]
 registered = call(hook, "isRegistered(bytes32)(bool)", pool_id)
 if registered not in ("true", "0x1", "1"):

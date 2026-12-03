@@ -179,12 +179,12 @@ contract SwapTest is Fixture {
         vm.snapshotValue("coldOverhead", hookCold - plainCold);
         vm.snapshotValue("warmOverhead", hookWarm - plainWarm);
 
-        assertEq(hookCold, 182_437);
+        assertEq(hookCold, 185_074);
         assertEq(plainCold, 143_207);
-        assertEq(hookWarm, 151_455);
+        assertEq(hookWarm, 154_067);
         assertEq(plainWarm, 120_111);
-        assertEq(hookWarm - plainWarm, 31_344);
-        assertEq(hookCold - plainCold, 39_230);
+        assertEq(hookWarm - plainWarm, 33_956);
+        assertEq(hookCold - plainCold, 41_867);
     }
 
     /// @notice Same-transaction Chainlink adapter path. Setup matches the mock snapshot: the first
@@ -210,8 +210,8 @@ contract SwapTest is Fixture {
 
         vm.snapshotValue("chainlinkFirst", linkFirst);
         vm.snapshotValue("chainlinkWarm", linkWarm);
-        assertEq(linkFirst, 204_635);
-        assertEq(linkWarm, 173_653);
+        assertEq(linkFirst, 207_272);
+        assertEq(linkWarm, 176_265);
     }
 
     /// @notice Same-transaction cost of a pool that reads a fresh volatility oracle.
@@ -256,10 +256,10 @@ contract SwapTest is Fixture {
         vm.snapshotValue("volFirst", volFirst);
         vm.snapshotValue("volWarm", volWarm);
         vm.snapshotValue("volWarmOverhead", volWarm - hookWarm);
-        assertEq(volFirst, 194_090);
-        assertEq(volWarm, 163_108);
-        assertEq(volWarm - hookWarm, 11_641);
-        assertEq(volFirst - hookFirst, 11_641);
+        assertEq(volFirst, 196_726);
+        assertEq(volWarm, 165_719);
+        assertEq(volWarm - hookWarm, 11_640);
+        assertEq(volFirst - hookFirst, 11_640);
     }
 
     function _initChainlinkPool() internal returns (PoolKey memory key) {

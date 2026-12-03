@@ -110,15 +110,17 @@ swap
                 open -> scaled fee
                 closed or ramp -> max(clock fee, scaled fee)
             updateDynamicLPFee when the fee changed
-            return fee | OVERRIDE_FEE_FLAG
+            if the regime is open and an opposite limit order is marketable:
+                fill it through PoolManager custom accounting
+            return fee | OVERRIDE_FEE_FLAG, and the fill delta when one happened
 ```
 
 Callbacks, and only these two:
 
 - `afterInitialize` reverts unless `sender` is the hook owner and the owner already registered that pool with `configurePool`, and it rejects a static-fee pool. It does not copy `defaultOracle`.
-- `beforeSwap` returns the fee override for that swap. The delta is zero. The hook does not take a fee of its own. The trading fee is the pool's LP fee, so LPs collect it through the normal Uniswap fee accounting.
+- `beforeSwap` returns the fee override for that swap. When the regime is open it can also return a delta that fills resting limit orders before the pool. The hook does not take a fee of its own. LPs collect trading fees on the amount that continues into the pool.
 
-The address is mined so the lowest 14 bits are `AFTER_INITIALIZE | BEFORE_SWAP` (`0x1080`). `beforeSwap` does not return a delta, so that flag is not set. `PoolKey.fee` must be `LPFeeLibrary.DYNAMIC_FEE_FLAG` (`0x800000`). The override flag is `0x400000`.
+The address is mined so the lowest 14 bits are `AFTER_INITIALIZE | BEFORE_SWAP | BEFORE_SWAP_RETURNS_DELTA` (`0x1088`). `PoolKey.fee` must be `LPFeeLibrary.DYNAMIC_FEE_FLAG` (`0x800000`). The override flag is `0x400000`.
 
 `beforeSwap` also writes the fee into pool storage with `updateDynamicLPFee` when it changed, so `StateLibrary.getSlot0` matches the fee the next swap will charge. The value the swap actually charges is the override returned from the hook. The stored fee is for readers.
 
@@ -204,32 +206,32 @@ Before is commit `04cf68cc`. After is this tree. The plain pool did not change. 
 
 | | Before, same tx | After, same tx | Saved |
 | --- | ---: | ---: | ---: |
-| Hook, first swap (writes regime and fee) | 212,275 | 182,437 | 29,838 |
+| Hook, first swap (writes regime and fee) | 212,275 | 185,074 | 27,201 |
 | Static fee, first swap | 143,207 | 143,207 | 0 |
-| First-swap overhead | 69,068 | 39,230 | 29,838 |
-| Hook, repeat swap | 164,173 | 151,455 | 12,718 |
+| First-swap overhead | 69,068 | 41,867 | 27,201 |
+| Hook, repeat swap | 164,173 | 154,067 | 10,106 |
 | Static fee, repeat swap | 120,111 | 120,111 | 0 |
-| Repeat overhead | 44,062 | 31,344 | 12,718 |
+| Repeat overhead | 44,062 | 33,956 | 10,106 |
 
 `updateDynamicLPFee` runs only when the quoted fee changed. That was already the case. It still runs on the first swap, on a regime change, on a post-close ramp step, on a step of the volatility scale, and on the first swap after the owner edits the fee of the current regime.
 
-The no-oracle path checks one flag in the oracle's existing storage word and does not read the volatility schedule. That check is 142 gas on both the first and the repeat swap. The plain pool is unchanged, so the overhead rose by the same 142.
+The no-oracle path checks one flag in the oracle's existing storage word and does not read the volatility schedule. While the regime is open it also checks whether the opposite limit book has an order. With an empty book that check is about 2,600 gas on both the first and the repeat swap. The plain pool is unchanged.
 
 **Chainlink adapter, same transaction.** `test_snapshot_swapGas_chainlink` is the same meter with `ChainlinkOracleAdapter`: sequencer up, past the grace period, fresh equity print, open regime at 0.30%. The first swap writes the stored fee.
 
 | | After, same tx |
 | --- | ---: |
-| Chainlink, first swap | 204,635 |
-| Chainlink, repeat swap | 173,653 |
+| Chainlink, first swap | 207,272 |
+| Chainlink, repeat swap | 176,265 |
 | Repeat overhead vs the mock hook | 22,198 |
 
 **Volatility oracle, same transaction.** `test_snapshot_swapGas_volatility` is the same meter with a fresh `VolatilityOracle` and realized vol inside the linear span (fee 6,500). The comparison row is the same hook with no schedule, swapped in that test.
 
 | | After, same tx |
 | --- | ---: |
-| Volatility, first swap | 194,090 |
-| Volatility, repeat swap | 163,108 |
-| Repeat overhead vs the no-oracle hook | 11,641 |
+| Volatility, first swap | 196,726 |
+| Volatility, repeat swap | 165,719 |
+| Repeat overhead vs the no-oracle hook | 11,640 |
 
 **Separate transactions.** Foundry 1.10's `vm.cool` marks a direct `SLOAD` cold and does not make the next external call cold, so it cannot measure this. `script/MeasureGas.s.sol` broadcasts each swap as its own Anvil transaction (chain id 31337 only). The router is the transaction target, so it starts warm. The PoolManager, hook, oracle, and tokens start cold. `gasUsed` is the receipt. Execution is `gasUsed` minus 21,000 and the calldata cost (4 per zero byte, 16 per non-zero byte).
 
@@ -251,7 +253,7 @@ forge script script/MeasureGas.s.sol --rpc-url anvil --broadcast
 
 On that meter the later mock hook is 31,208 of `gasUsed` above the later static pool (30,992 of execution). The Chainlink later transaction is 173,764 `gasUsed`: 22,186 above the mock later transaction and 53,394 above the static later transaction.
 
-Both forge figures include the test router. The separate-transaction table above is the previous Anvil meter and was not re-run. The same-transaction no-oracle path is 142 gas higher. The hook runtime is 17,934 bytes (`forge inspect src/StockHoursHook.sol:StockHoursHook deployedBytecode`), under the 24 KB limit. It was 15,009 bytes before the volatility schedule.
+Both forge figures include the test router. The separate-transaction table above is the previous Anvil meter and was not re-run. The same-transaction no-oracle path is about 2,600 gas higher because an open-session swap checks the limit book. The hook runtime is reported by `forge build --sizes` and stays under the 24,576 byte limit.
 
 ## Tests
 
@@ -321,7 +323,7 @@ Local rehearsal of that demo pool, still not Base Sepolia. Anvil is started with
 bash script/verify-base-sepolia-anvil.sh
 ```
 
-`InitializePool` does not add liquidity. The hook is mined and deployed through the deterministic CREATE2 factory `0x4e59b44847b379578588920cA78FbF26c0B4956C`, which is what `forge script --broadcast` uses for a salted `new`. The broadcaster's address is not part of the hook address. The constructor arguments are the PoolManager and the owner. Mining against the broadcaster produces an address without the `0x1080` flags, and the constructor reverts `HookAddressNotValid`.
+`InitializePool` does not add liquidity. The hook is mined and deployed through the deterministic CREATE2 factory `0x4e59b44847b379578588920cA78FbF26c0B4956C`, which is what `forge script --broadcast` uses for a salted `new`. The broadcaster's address is not part of the hook address. The constructor arguments are the PoolManager and the owner. Mining against the broadcaster produces an address without the `0x1088` flags, and the constructor reverts `HookAddressNotValid`.
 
 The tests do not broadcast to a public network. `test_factoryDeployHasHookFlags` deploys through that factory. `script/ci-anvil-deploy.sh` broadcasts `DeployAnvil` to a local Anvil node. `script/verify-base-sepolia-anvil.sh` rehearses the Base Sepolia demo pool on a local Anvil node. CI runs both. `script/MeasureGas.s.sol` is the separate-transaction gas measurement, also local Anvil only.
 

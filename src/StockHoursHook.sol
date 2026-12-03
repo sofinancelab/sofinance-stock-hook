@@ -6,11 +6,12 @@ import {Hooks} from "@uniswap/v4-core/src/libraries/Hooks.sol";
 import {LPFeeLibrary} from "@uniswap/v4-core/src/libraries/LPFeeLibrary.sol";
 import {PoolId, PoolIdLibrary} from "@uniswap/v4-core/src/types/PoolId.sol";
 import {PoolKey} from "@uniswap/v4-core/src/types/PoolKey.sol";
-import {BeforeSwapDelta, BeforeSwapDeltaLibrary} from "@uniswap/v4-core/src/types/BeforeSwapDelta.sol";
+import {BeforeSwapDelta} from "@uniswap/v4-core/src/types/BeforeSwapDelta.sol";
 import {IPoolManager} from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
 
 import {IPriceOracle} from "./interfaces/IPriceOracle.sol";
 import {IVolatilityOracle} from "./interfaces/IVolatilityOracle.sol";
+import {LimitOrderBook} from "./libraries/LimitOrderBook.sol";
 import {NyseHolidaySeed} from "./libraries/NyseHolidaySeed.sol";
 import {NyseTime} from "./libraries/NyseTime.sol";
 
@@ -27,10 +28,17 @@ import {NyseTime} from "./libraries/NyseTime.sol";
 ///      scaled fee and the fee the clock would already charge, so the closed-session trading fee is never lowered.
 ///      A volatility read that is missing or stale charges the stale trading fee. LPs collect that trading fee.
 ///
+///      A registered pool also accepts resting limit orders. While the regime is open, `beforeSwap` fills opposite
+///      orders whose tick is better than or equal to the pool price, at the maker's tick, and the rest of the swap
+///      continues into the pool. LPs collect trading fees on that remainder. A closed session, the post-close ramp,
+///      or a stale price or volatility read does not fill resting orders.
+///
 ///      Callbacks: `afterInitialize` (reject a pool the owner has not pre-registered) and `beforeSwap` (override the
-///      LP fee for that swap). The fee override is `fee | LPFeeLibrary.OVERRIDE_FEE_FLAG`, which PoolManager applies
-///      only on dynamic-fee pools. `staleAfter` is stored per pool so it can match that pool's feed heartbeat.
+///      LP fee, and optionally a custom-accounting delta for a limit fill). The fee override is
+///      `fee | LPFeeLibrary.OVERRIDE_FEE_FLAG`, which PoolManager applies only on dynamic-fee pools. `staleAfter` is
+///      stored per pool so it can match that pool's feed heartbeat.
 contract StockHoursHook is BaseHook {
+    using LimitOrderBook for LimitOrderBook.State;
     using LPFeeLibrary for uint24;
     using PoolIdLibrary for PoolKey;
 
@@ -155,6 +163,8 @@ contract StockHoursHook is BaseHook {
     mapping(PoolId id => PoolStorage config) internal _configs;
     mapping(PoolId id => VolConfig config) internal _volConfigs;
     mapping(uint32 yyyymmdd => uint8 kind) public dayKindOf;
+    /// @dev Appended so the fee word and the oracle word stay where they are.
+    LimitOrderBook.State internal _book;
 
     event PoolInitialized(PoolId indexed poolId);
     /// @notice Emitted when a pool id is registered for the first time. `oracle` is the feed for that pool.
@@ -235,7 +245,7 @@ contract StockHoursHook is BaseHook {
             afterSwap: false,
             beforeDonate: false,
             afterDonate: false,
-            beforeSwapReturnDelta: false,
+            beforeSwapReturnDelta: true,
             afterSwapReturnDelta: false,
             afterAddLiquidityReturnDelta: false,
             afterRemoveLiquidityReturnDelta: false
@@ -440,7 +450,7 @@ contract StockHoursHook is BaseHook {
         return BaseHook.afterInitialize.selector;
     }
 
-    function _beforeSwap(address, PoolKey calldata key, IPoolManager.SwapParams calldata, bytes calldata)
+    function _beforeSwap(address, PoolKey calldata key, IPoolManager.SwapParams calldata params, bytes calldata)
         internal
         override
         returns (bytes4, BeforeSwapDelta, uint24)
@@ -449,12 +459,57 @@ contract StockHoursHook is BaseHook {
         Status memory status = _quote(id, block.timestamp);
         _recordRuntime(id, key, status);
         emit FeeApplied(id, uint8(status.regime), status.feedStale);
-        return
-            (
-                BaseHook.beforeSwap.selector,
-                BeforeSwapDeltaLibrary.ZERO_DELTA,
-                status.fee | LPFeeLibrary.OVERRIDE_FEE_FLAG
-            );
+        BeforeSwapDelta delta;
+        // Open is the only regime with a fresh price during the session. Closed, ramp, and stale fall through.
+        if (status.regime == Regime.Open && _book.hasResting(id, !params.zeroForOne)) {
+            delta = _book.fillResting(poolManager, key, params);
+        }
+        return (BaseHook.beforeSwap.selector, delta, status.fee | LPFeeLibrary.OVERRIDE_FEE_FLAG);
+    }
+
+    // -------------------------------------------- Limit orders -------------------------------------------
+
+    /// @notice Rest a limit order. `zeroForOne` sells token0 for token1. The tick is the maker's price.
+    ///         The input tokens move to the hook. Filled output is paid by `claimLimitOrder`.
+    function placeLimitOrder(PoolKey calldata key, bool zeroForOne, int24 tick, uint128 amount)
+        external
+        returns (uint256 orderId)
+    {
+        if (address(key.hooks) != address(this)) revert HookMismatch();
+        if (!_configs[key.toId()].exists) revert PoolNotRegistered();
+        orderId = _book.place(key, msg.sender, zeroForOne, tick, amount);
+    }
+
+    /// @notice Return the unfilled input to the maker. Claimable output is left in place.
+    function cancelLimitOrder(PoolKey calldata key, uint256 orderId) external returns (uint128 inputReturned) {
+        if (address(key.hooks) != address(this)) revert HookMismatch();
+        inputReturned = _book.cancel(key, orderId, msg.sender);
+    }
+
+    /// @notice Pay the maker the output filled so far.
+    function claimLimitOrder(PoolKey calldata key, uint256 orderId) external returns (uint128 outputAmount) {
+        if (address(key.hooks) != address(this)) revert HookMismatch();
+        outputAmount = _book.claim(key, orderId, msg.sender);
+    }
+
+    function getLimitOrder(uint256 orderId)
+        external
+        view
+        returns (
+            address maker,
+            PoolId poolId,
+            int24 tick,
+            bool zeroForOne,
+            bool live,
+            uint128 inputRemaining,
+            uint128 outputClaimable
+        )
+    {
+        return _book.getOrder(orderId);
+    }
+
+    function bestLimitTick(PoolId id, bool zeroForOne) external view returns (bool active, int24 tick) {
+        return _book.bestTick(id, zeroForOne);
     }
 
     // ---------------------------------------------- Internal ---------------------------------------------

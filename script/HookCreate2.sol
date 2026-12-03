@@ -12,7 +12,7 @@ import {StockHoursHook} from "../src/StockHoursHook.sol";
 /// @notice Mine and deploy `StockHoursHook` through the deterministic CREATE2 factory.
 /// @dev `forge script --broadcast` does not CREATE2 from the broadcaster. Salted `new`
 ///      is sent to `0x4e59b44847b379578588920cA78FbF26c0B4956C`. Mining against the
-///      broadcaster yields an address whose low bits are not `0x1080`, and the
+///      broadcaster produces an address whose low bits are not `0x1088`, and the
 ///      constructor reverts `HookAddressNotValid`. This helper calls the factory
 ///      itself, so a dry run and a broadcast use the same deployer.
 ///
