@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.26;
 
-import {Vm} from "forge-std/Vm.sol";
+import {console2} from "forge-std/console2.sol";
+import {Vm, VmSafe} from "forge-std/Vm.sol";
 import {IHooks} from "@uniswap/v4-core/src/interfaces/IHooks.sol";
 import {IPoolManager} from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
 import {TickMath} from "@uniswap/v4-core/src/libraries/TickMath.sol";
@@ -250,6 +251,57 @@ contract LimitOrderTest is Fixture {
         (address owner,,,,,,) = hook.getLimitOrder(1);
         assertEq(owner, address(0));
         assertEq(evil.balanceOf(agentA), 5e18);
+    }
+
+    /// @notice Same-transaction cost of a swap that fills a resting order, versus the same hook with an empty book.
+    function test_snapshot_swapGas_limitFill() public {
+        vm.pauseGasMetering();
+        PoolKey memory booked = _initHookPool();
+        PoolKey memory empty = _initHookPool();
+        _fresh(OPEN);
+        _place(booked, false, 0, 1e18);
+        vm.resumeGasMetering();
+
+        _swap(empty, -4e14);
+        uint256 emptyFirst = vm.lastCallGas().gasTotalUsed;
+        _swap(booked, -4e14);
+        uint256 fillFirst = vm.lastCallGas().gasTotalUsed;
+        _swap(empty, -4e14);
+        uint256 emptyWarm = vm.lastCallGas().gasTotalUsed;
+        _swap(booked, -4e14);
+        uint256 fillWarm = vm.lastCallGas().gasTotalUsed;
+
+        console2.log("same-tx limit fill first");
+        console2.log(fillFirst);
+        console2.log("same-tx empty book first");
+        console2.log(emptyFirst);
+        console2.log("same-tx limit fill repeat");
+        console2.log(fillWarm);
+        console2.log("same-tx empty book repeat");
+        console2.log(emptyWarm);
+        console2.log("fill repeat overhead");
+        console2.log(fillWarm - emptyWarm);
+
+        if (vm.isContext(VmSafe.ForgeContext.Coverage)) return;
+        vm.snapshotValue("limitFillFirst", fillFirst);
+        vm.snapshotValue("limitFillWarm", fillWarm);
+        vm.snapshotValue("limitFillOverhead", fillWarm - emptyWarm);
+        assertEq(fillFirst, 220_457);
+        assertEq(emptyFirst, 185_074);
+        assertEq(fillWarm, 192_656);
+        assertEq(emptyWarm, 154_067);
+        assertEq(fillWarm - emptyWarm, 38_589);
+        assertEq(fillFirst - emptyFirst, 35_383);
+    }
+
+    function test_runtimeFitsUnderTheContractLimit() public view {
+        uint256 size;
+        address hookAddr = address(hook);
+        assembly {
+            size := extcodesize(hookAddr)
+        }
+        assertEq(size, 20_341);
+        assertLt(size, 24_576);
     }
 
     function testFuzz_closedSessionKeepsTheOrder(uint128 amount) public {

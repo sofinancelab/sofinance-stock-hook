@@ -122,6 +122,16 @@ Callbacks, and only these two:
 
 The address is mined so the lowest 14 bits are `AFTER_INITIALIZE | BEFORE_SWAP | BEFORE_SWAP_RETURNS_DELTA` (`0x1088`). `PoolKey.fee` must be `LPFeeLibrary.DYNAMIC_FEE_FLAG` (`0x800000`). The override flag is `0x400000`.
 
+## Limit orders
+
+`placeLimitOrder` pulls the input token into the hook and rests the order on one side of a registered pool. `cancelLimitOrder` returns the unfilled input to the owner. `claimLimitOrder` pays the filled output. A filled order stays until its owner claims.
+
+A swap fills opposite orders only when the session is open and both the price feed and, if the pool uses one, the volatility feed are fresh. A closed session, a ramp, or a stale feed leaves every order resting and the swap goes to the pool at that regime's fee. During an open session the hook fills orders whose tick is better than or equal to the pool price, best tick first and first-in at a tick, up to eight orders. The swap pays the maker's tick, not the pool price. Whatever input is left continues into the pool, and LPs collect trading fees on that remainder. A limit fill itself does not charge the LP fee.
+
+Zero amounts, an unregistered pool, a hook that is not this one, a native currency, and a cancel or claim from anyone but the owner all revert. The book holds at most 32 price levels and 32 orders on a level.
+
+`bash script/ci-anvil-limit.sh` places an order from one contract and swaps from the deployer on a local Anvil node. It does not broadcast anywhere else.
+
 `beforeSwap` also writes the fee into pool storage with `updateDynamicLPFee` when it changed, so `StateLibrary.getSlot0` matches the fee the next swap will charge. The value the swap actually charges is the override returned from the hook. The stored fee is for readers.
 
 View functions, for a UI or an off-chain adapter:
@@ -253,7 +263,20 @@ forge script script/MeasureGas.s.sol --rpc-url anvil --broadcast
 
 On that meter the later mock hook is 31,208 of `gasUsed` above the later static pool (30,992 of execution). The Chainlink later transaction is 173,764 `gasUsed`: 22,186 above the mock later transaction and 53,394 above the static later transaction.
 
-Both forge figures include the test router. The separate-transaction table above is the previous Anvil meter and was not re-run. The same-transaction no-oracle path is about 2,600 gas higher because an open-session swap checks the limit book. The hook runtime is reported by `forge build --sizes` and stays under the 24,576 byte limit.
+Both forge figures include the test router. The separate-transaction table above is the previous Anvil meter and was not re-run. The same-transaction no-oracle path is about 2,600 gas higher because an open-session swap checks the limit book.
+
+**Limit fill, same transaction.** `test_snapshot_swapGas_limitFill` is the same meter. One pool has a resting order at the pool price. The other pool's book is empty. Each swap spends 0.4 tokens. The order is large enough that both the first and the repeat swap fill against it. The empty-book rows match the no-oracle hook rows above.
+
+| | After, same tx |
+| --- | ---: |
+| Limit fill, first swap | 220,457 |
+| Empty book, first swap | 185,074 |
+| First-swap overhead | 35,383 |
+| Limit fill, repeat swap | 192,656 |
+| Empty book, repeat swap | 154,067 |
+| Repeat overhead | 38,589 |
+
+The hook runtime is 20,341 bytes (`forge build --sizes` and `extcodesize` agree). The EIP-170 limit is 24,576 bytes, so 4,235 bytes remain. The matching code lives in `LimitOrderBook` (12,153 bytes) and the hook delegatecalls it.
 
 ## Tests
 
@@ -263,11 +286,12 @@ forge build
 forge test
 python3 keeper/test_volatility.py
 bash script/ci-anvil-volatility.sh
+bash script/ci-anvil-limit.sh
 ```
 
 Foundry 1.0 or newer, Solidity 0.8.26, Cancun. `ffi` is off. The suite is fork-free: it deploys `PoolManager` in the test and swaps through it.
 
-The tests cover regime transitions, both 2026 DST boundaries, the 2026 and 2027 holiday rules, a half-day early close, the closing ramp, a 2028 date that is still a trading day, staleness (including an oracle that reverts or burns the stipend, a Chainlink sequencer that is down or inside its grace period, and a Pyth confidence interval that is too wide), fee bounds, owner events, the two-step ownership transfer, `onlyPoolManager`, an oracle that tries to reenter, and a full swap. A higher fee returns strictly fewer tokens to the trader.
+The tests cover regime transitions, both 2026 DST boundaries, the 2026 and 2027 holiday rules, a half-day early close, the closing ramp, a 2028 date that is still a trading day, staleness (including an oracle that reverts or burns the stipend, a Chainlink sequencer that is down or inside its grace period, and a Pyth confidence interval that is too wide), fee bounds, owner events, the two-step ownership transfer, `onlyPoolManager`, an oracle that tries to reenter, and a full swap. A higher fee returns strictly fewer tokens to the trader. Limit-order tests cover place, cancel, partial fill, full fill, and claim, including a closed session and a stale oracle that leave the order resting, and one account placing an order that another account's swap fills before the pool.
 
 `forge script script/Demo.s.sol --tc Demo -vv` runs the same three regimes in memory and prints the fee and the amount out. It does not broadcast.
 
@@ -349,6 +373,7 @@ The tests do not broadcast to a public network. `test_factoryDeployHasHookFlags`
 
 ```
 src/StockHoursHook.sol            hook
+src/libraries/LimitOrderBook.sol  resting limit orders
 src/VolatilityOracle.sol          keeper-written realized volatility
 keeper/                           off-chain realized-volatility keeper
 src/libraries/NyseTime.sol        New York clock and session

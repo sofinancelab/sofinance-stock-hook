@@ -24,3 +24,5 @@ jobs:
         run: python3 keeper/test_volatility.py
       - name: submit realized volatility on a local anvil
         run: bash script/ci-anvil-volatility.sh
+      - name: fill a resting limit order on a local anvil
+        run: bash script/ci-anvil-limit.sh
