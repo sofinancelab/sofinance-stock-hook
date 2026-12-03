@@ -13,6 +13,7 @@ import {MockERC20} from "solmate/src/test/utils/mocks/MockERC20.sol";
 import {HookFlags} from "../src/libraries/HookFlags.sol";
 import {MockPriceOracle} from "../src/oracles/MockPriceOracle.sol";
 import {StockHoursHook} from "../src/StockHoursHook.sol";
+import {VolatilityOracle} from "../src/VolatilityOracle.sol";
 import {DeployBaseSepolia} from "../script/DeployBaseSepolia.s.sol";
 import {HookCreate2} from "../script/HookCreate2.sol";
 
@@ -76,6 +77,22 @@ contract DeployBaseSepoliaTest is Test {
         assertEq(price.price(), 100e8);
         assertGt(price.updatedAt(), 0);
         assertEq(price.owner(), deployer);
+
+        VolatilityOracle vol = VolatilityOracle(json.readAddress(".volatilityOracle"));
+        assertEq(vol.owner(), deployer);
+        assertTrue(vol.isKeeper(deployer));
+        (uint24 bps,, bool stale) = vol.getVolatility(id);
+        assertEq(bps, 2_000);
+        assertFalse(stale);
+        StockHoursHook.PoolConfig memory cfg = hook.getPoolConfig(id);
+        assertTrue(cfg.volEnabled);
+        assertEq(cfg.volatilityOracle, address(vol));
+        assertEq(cfg.volFeeCap, 10_000);
+        assertEq(cfg.volLowBps, 2_000);
+        assertEq(cfg.volHighBps, 8_000);
+        address book = json.readAddress(".limitOrderBook");
+        assertGt(book.code.length, 0);
+        assertTrue(book != address(hook) && book != MANAGER);
     }
 
     /// @dev Replace every copy of `from` in `code` with `to`. `noDelegateCall` embeds `address(this)`.

@@ -12,6 +12,7 @@ import {MockERC20} from "solmate/src/test/utils/mocks/MockERC20.sol";
 
 import {MockPriceOracle} from "../src/oracles/MockPriceOracle.sol";
 import {StockHoursHook} from "../src/StockHoursHook.sol";
+import {VolatilityOracle} from "../src/VolatilityOracle.sol";
 import {DeployGuard} from "./DeployGuard.sol";
 
 /// @notice Deploy the hook on Base Sepolia and open one demo pool from the owner key.
@@ -31,6 +32,10 @@ import {DeployGuard} from "./DeployGuard.sol";
 ///
 ///      The hook has no setter that must run after `initialize`. When this script deploys the
 ///      mock oracle, it pushes one print afterward so the new pool is not left on an empty feed.
+///      It also deploys `VolatilityOracle`, authorizes the broadcaster as a keeper, registers a
+///      volatility schedule (cap 1.00% between 20% and 80% annualized), and stores one fresh
+///      20% print so the pool is not stuck on the stale trading fee. `LimitOrderBook` is the
+///      library the hook delegatecalls. Its address is read from the linked hook bytecode.
 ///      `transferOwnership` is last, and only when `HOOK_OWNER` is a different address. That
 ///      address must `acceptOwnership` before it can change the pool. The pool already exists.
 ///
@@ -48,8 +53,10 @@ contract DeployBaseSepolia is DeployGuard {
     int24 internal constant TICK_SPACING = 60;
 
     StockHoursHook internal hook;
+    VolatilityOracle internal volOracle;
     PoolKey internal poolKey;
     address internal oracle;
+    address internal book;
     address internal stock;
     address internal usd;
     int24 internal openedTick;
@@ -68,6 +75,8 @@ contract DeployBaseSepolia is DeployGuard {
 
         vm.startBroadcast(key);
         hook = _deployMined(IPoolManager(BASE_SEPOLIA_POOL_MANAGER), deployer, salt, predictedHook);
+        volOracle = new VolatilityOracle(deployer);
+        volOracle.setKeeper(deployer, true);
         if (deployMock) {
             oracle = address(new MockPriceOracle());
             console2.log("Deployed MockPriceOracle", oracle);
@@ -87,16 +96,22 @@ contract DeployBaseSepolia is DeployGuard {
 
         // Allowlist first. initialize checks it, and the caller here is the owner, not a router.
         hook.configurePool(poolKey, 3_000, 10_000, 30_000, 1 hours, 4 days, 0, oracle);
+        hook.configureVolatility(poolKey, address(volOracle), 10_000, 2_000, 8_000);
         openedTick = IPoolManager(BASE_SEPOLIA_POOL_MANAGER).initialize(poolKey, SQRT_PRICE_1_1);
         if (deployMock) {
             MockPriceOracle(oracle).set(100e8, block.timestamp);
             pushedMockPrint = true;
         }
+        volOracle.updateVolatility(poolKey.toId(), 2_000);
         if (nextOwner != deployer) hook.transferOwnership(nextOwner);
         vm.stopBroadcast();
 
+        book = _limitOrderBook(address(hook));
+
         PoolId id = poolKey.toId();
         console2.log("hook", address(hook));
+        console2.log("VolatilityOracle", address(volOracle));
+        console2.log("LimitOrderBook", book);
         console2.log("currency0", Currency.unwrap(poolKey.currency0));
         console2.log("currency1", Currency.unwrap(poolKey.currency1));
         console2.log("fee", uint256(poolKey.fee));
@@ -131,6 +146,11 @@ contract DeployBaseSepolia is DeployGuard {
         _lineAddress("owner", owner_);
         _lineAddress("pendingOwner", pendingOwner);
         _lineAddress("oracle", oracle);
+        _lineAddress("volatilityOracle", address(volOracle));
+        _lineAddress("limitOrderBook", book);
+        _lineUint("volFeeCap", 10_000);
+        _lineUint("volLowBps", 2_000);
+        _lineUint("volHighBps", 8_000);
         _lineAddress("testStock", stock);
         _lineAddress("testUsd", usd);
         vm.writeLine(DEPLOYMENT_PATH, '  "poolKey": {');

@@ -123,6 +123,18 @@ price = int(call(doc["oracle"], "price()(int256)").split()[0])
 updated = int(call(doc["oracle"], "updatedAt()(uint256)").split()[0])
 if price != 10_000_000_000 or updated == 0:
     raise SystemExit(f"mock print was not pushed: price {price} updatedAt {updated}")
+vol = doc["volatilityOracle"]
+book = doc["limitOrderBook"]
+if int(call(vol, "owner()(address)"), 16) != int(doc["owner"], 16):
+    raise SystemExit("volatility oracle owner is not the hook owner")
+vol_text = call(vol, "getVolatility(bytes32)(uint24,uint40,bool)", pool_id).replace("(", " ").replace(")", " ").replace(",", " ")
+vol_read = [token for token in vol_text.split() if not token.startswith("[")]
+if vol_read[0] != "2000" or vol_read[-1].lower() != "false":
+    raise SystemExit(f"seeded volatility was not stored: {vol_read}")
+for label, addr in (("volatilityOracle", vol), ("limitOrderBook", book)):
+    size = subprocess.check_output(["cast", "codesize", addr, "--rpc-url", rpc], text=True).strip()
+    if size == "0":
+        raise SystemExit(f"{label} {addr} has no code")
 c0 = int(doc["poolKey"]["currency0"], 16)
 c1 = int(doc["poolKey"]["currency1"], 16)
 if not (c0 < c1 and doc["poolKey"]["fee"] == "0x800000" and doc["poolKey"]["hooks"].lower() == hook.lower()):
