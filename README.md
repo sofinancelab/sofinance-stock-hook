@@ -58,6 +58,8 @@ A stale price feed still wins. The hook does not call the volatility oracle on t
 
 `VolatilityOracle` stores one keeper write per pool id: `volatilityBps` (`uint24`) and `updatedAt` (`uint40`). The owner authorizes keepers. A keeper may write one pool or a batch. A value above `100_000` bps (1000%) is rejected. Reads never revert. An unset pool returns `isStale = true`. Editing `configurePool` after a schedule is set keeps the schedule, and reverts if the new base or stale fee would leave `volFeeCap` outside `baseFee <= volFeeCap < staleFee`.
 
+`keeper/` computes that bps figure from a price series and can submit it to a local Anvil node. See `keeper/README.md`. The keeper does not print a private key and does not broadcast to a public network.
+
 ## Market hours
 
 `NyseTime` converts a unix timestamp to America/New_York without an external timezone oracle.
@@ -257,6 +259,8 @@ Both forge figures include the test router. The separate-transaction table above
 git submodule update --init --recursive
 forge build
 forge test
+python3 keeper/test_volatility.py
+bash script/ci-anvil-volatility.sh
 ```
 
 Foundry 1.0 or newer, Solidity 0.8.26, Cancun. `ffi` is off. The suite is fork-free: it deploys `PoolManager` in the test and swaps through it.
@@ -344,6 +348,7 @@ The tests do not broadcast to a public network. `test_factoryDeployHasHookFlags`
 ```
 src/StockHoursHook.sol            hook
 src/VolatilityOracle.sol          keeper-written realized volatility
+keeper/                           off-chain realized-volatility keeper
 src/libraries/NyseTime.sol        New York clock and session
 src/libraries/NyseHolidaySeed.sol 2026 and 2027 NYSE dates
 src/oracles/                      Chainlink, Pyth, mock

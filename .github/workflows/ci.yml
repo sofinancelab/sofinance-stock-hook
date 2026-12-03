@@ -20,3 +20,7 @@ jobs:
         run: bash script/ci-anvil-deploy.sh
       - name: rehearse the Base Sepolia demo pool on a local anvil
         run: bash script/verify-base-sepolia-anvil.sh
+      - name: volatility keeper unit tests
+        run: python3 keeper/test_volatility.py
+      - name: submit realized volatility on a local anvil
+        run: bash script/ci-anvil-volatility.sh
