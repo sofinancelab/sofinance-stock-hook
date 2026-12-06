@@ -7,3 +7,4 @@ deployments/
 lcov.info
 __pycache__/
 *.pyc
+.stockhook-positions.json
