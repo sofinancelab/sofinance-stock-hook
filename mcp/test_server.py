@@ -270,6 +270,15 @@ class ServerTest(unittest.TestCase):
         self.assertIn(str(server.MIN_SQRT), swap[4])
         self.assertIn("-1000000000000000", swap[4])
 
+    def test_line_framing_reply_matches(self) -> None:
+        hook, _ = self.server()
+        incoming = io.BytesIO(b'{"jsonrpc":"2.0","id":7,"method":"ping"}\n')
+        outgoing = io.BytesIO()
+        server.serve(hook, incoming, outgoing)
+        reply = json.loads(outgoing.getvalue().decode().strip())
+        self.assertEqual(reply["id"], 7)
+        self.assertNotIn(b"Content-Length", outgoing.getvalue())
+
     def test_framing_round_trip(self) -> None:
         hook, _cast = self.server()
         incoming = io.BytesIO(server.encode_message({"jsonrpc": "2.0", "id": 1, "method": "ping"}))

@@ -139,13 +139,24 @@ def encode_message(payload: dict) -> bytes:
     return f"Content-Length: {len(body)}\r\n\r\n".encode() + body
 
 
-def read_message(stream) -> dict | None:
+def read_message(stream, framing: dict | None = None) -> dict | None:
+    """Reads one message. Accepts Content-Length framing or one JSON object per line.
+
+    MCP stdio clients such as Claude Code send newline-delimited JSON. When `framing`
+    is a dict, its "mode" key is set to "lines" or "headers" so replies can match.
+    """
     headers: dict[bytes, bytes] = {}
     while True:
         line = stream.readline()
         if line == b"":
             return None
+        if not headers and line.lstrip().startswith(b"{"):
+            if framing is not None:
+                framing["mode"] = "lines"
+            return json.loads(line.decode())
         if line in (b"\r\n", b"\n"):
+            if not headers:
+                continue
             break
         if b":" not in line:
             continue
@@ -157,7 +168,60 @@ def read_message(stream) -> dict | None:
     body = stream.read(length)
     if len(body) < length:
         return None
+    if framing is not None:
+        framing["mode"] = "headers"
     return json.loads(body.decode())
+
+
+def _token_moves(logs: list, wallet: str, doc: dict, env: dict) -> dict:
+    """Net ERC-20 transfers into the wallet in one receipt, keyed by symbol, in base units."""
+    key = doc.get("poolKey") or {}
+    symbols = {
+        str(key.get("currency0", "")).lower(): env.get("SYMBOL0", "token0"),
+        str(key.get("currency1", "")).lower(): env.get("SYMBOL1", "token1"),
+    }
+    padded = "0x" + wallet.lower()[2:].rjust(64, "0")
+    moves: dict = {}
+    for log in logs:
+        topics = [str(t).lower() for t in (log.get("topics") or [])]
+        if len(topics) != 3 or topics[0] != positions.TRANSFER_TOPIC:
+            continue
+        symbol = symbols.get(str(log.get("address", "")).lower())
+        if symbol is None:
+            continue
+        value = int(log.get("data") or "0x0", 16)
+        if topics[2] == padded:
+            moves[symbol] = moves.get(symbol, 0) + value
+        if topics[1] == padded:
+            moves[symbol] = moves.get(symbol, 0) - value
+    return {symbol: str(value) for symbol, value in moves.items()}
+
+
+def _known_positions_path(env: dict) -> str:
+    return env.get("MCP_POSITIONS_FILE") or ".stockhook-positions.json"
+
+
+def _read_known(env: dict) -> list[int]:
+    try:
+        with open(_known_positions_path(env)) as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return []
+    return [int(item) for item in data if str(item).isdigit()]
+
+
+def _remember(env: dict, token_id) -> None:
+    if token_id is None:
+        return
+    known = _read_known(env)
+    value = int(str(token_id), 0)
+    if value not in known:
+        known.append(value)
+    try:
+        with open(_known_positions_path(env), "w") as handle:
+            json.dump(known, handle)
+    except OSError:
+        pass
 
 
 class SubprocessCast:
@@ -287,12 +351,19 @@ class HookServer:
         token = doc["token0"] if zero_for_one else doc["token1"]
         self._send(token, "approve(address,uint256)", [doc["swapRouter"], str(amount)], account)
         params = f"({str(zero_for_one).lower()},{specified},{limit})"
+        before = self.pool_status()
         receipt = self._send(doc["swapRouter"], SWAP_SIG, [self._key(doc), params, "(false,false)", "0x"], account)
         status = self.pool_status()
+        try:
+            moves = _token_moves(receipt["logs"], self._signer_address(account), doc, self.env)
+        except ToolError:
+            moves = {}
         return {
             "tx": receipt["tx"],
             "zeroForOne": zero_for_one,
             "amountIn": amount,
+            "walletDelta": moves,
+            "feeChargedLabel": before["feeLabel"],
             "regime": status["regime"],
             "fee": status["fee"],
             "feeLabel": status["feeLabel"],
@@ -413,11 +484,8 @@ class HookServer:
         status = self.pool_status()
         values = self._call_view(
             quoter,
-            "quoteExactInputSingle((address,address,uint24,int24,address),bool,uint128,bytes)(uint256,uint256)",
-            self._key(doc),
-            str(zero_for_one).lower(),
-            str(amount),
-            "0x",
+            "quoteExactInputSingle(((address,address,uint24,int24,address),bool,uint128,bytes))(uint256,uint256)",
+            f"({self._key(doc)},{str(zero_for_one).lower()},{amount},0x)",
         )
         return {
             "sent": False,
@@ -455,10 +523,13 @@ class HookServer:
         plan = self._plan(positions.ACTIONS_MINT, param, doc)
         deadline = self._deadline()
         receipt = self._send(manager, "modifyLiquidities(bytes,uint256)", [plan, str(deadline)], account)
+        token_id = positions.minted_token_id(receipt["logs"])
+        _remember(self.env, token_id)
         return {
             "tx": receipt["tx"],
             "approvals": approvals,
-            "tokenId": positions.minted_token_id(receipt["logs"]),
+            "tokenId": token_id,
+            "deposited": {k: str(-int(v)) for k, v in _token_moves(receipt["logs"], recipient, doc, self.env).items()},
             "tickLower": tick_lower,
             "tickUpper": tick_upper,
             "liquidity": liquidity,
@@ -480,10 +551,13 @@ class HookServer:
         manager = self._require(doc, "positionManager", "POSITION_MANAGER")
         wallet = self._signer_address(self._account(args))
         next_id = _int_at(self._call_view(manager, "nextTokenId()(uint256)"), 0)
-        start = max(1, next_id - 250)
+        window = int(self.env.get("MCP_POSITION_SCAN") or "250")
+        start = max(1, next_id - window)
         found = []
         hook = doc["hook"].lower()
-        for token_id in range(next_id - 1, start - 1, -1):
+        known = _read_known(self.env)
+        candidates = sorted(set(known + list(range(next_id - 1, start - 1, -1))), reverse=True)
+        for token_id in candidates:
             try:
                 owner = str(self._call_view(manager, "ownerOf(uint256)(address)", str(token_id))[0])
             except ToolError:
@@ -514,7 +588,7 @@ class HookServer:
                     "owner": owner,
                 }
             )
-        return {"wallet": wallet, "positions": found, "truncated": next_id - 1 > 250}
+        return {"wallet": wallet, "positions": found, "truncated": next_id - 1 > window}
 
     def _decrease(self, args: dict, remove_all: bool) -> dict:
         doc = self._periphery()
@@ -539,7 +613,18 @@ class HookServer:
         )
         plan = self._plan(positions.ACTIONS_DECREASE, param, doc)
         receipt = self._send(manager, "modifyLiquidities(bytes,uint256)", [plan, str(self._deadline())], account)
-        return {"tx": receipt["tx"], "tokenId": token_id, "liquidity": liquidity, "action": "remove_liquidity"}
+        received = {}
+        try:
+            received = _token_moves(receipt["logs"], self._signer_address(account), doc, self.env)
+        except ToolError:
+            received = {}
+        return {
+            "tx": receipt["tx"],
+            "tokenId": token_id,
+            "liquidity": liquidity,
+            "received": received,
+            "action": "remove_liquidity",
+        }
 
     def _ticks(self, args: dict, doc: dict, spacing: int) -> tuple[int, int]:
         if args.get("tickLower") is not None or args.get("tickUpper") is not None:
@@ -752,7 +837,7 @@ def _tool(name: str, description: str, properties: dict, required: list[str]) ->
 
 
 _ACCOUNT = {"type": "string", "description": "Unlocked account that signs the transaction. No private key."}
-_AMOUNT = {"type": "string", "description": "Exact input amount, as a positive integer."}
+_AMOUNT = {"type": "string", "description": "Exact input amount in base units, as a positive integer. tSTOCK and tUSDC use 18 decimals, so 1 token is 1000000000000000000."}
 _SIDE = {"type": "boolean", "description": "True sells token0 for token1."}
 
 _TICK = {"type": "integer", "description": "Tick boundary. Must be a multiple of the pool tick spacing."}
@@ -761,7 +846,7 @@ _RANGE = {
     "description": "Half-width in ticks around the current tick. Used when tickLower and tickUpper are omitted.",
 }
 _LIQUIDITY = {"type": "string", "description": "Position liquidity as a positive integer. Omit when passing token amounts."}
-_TOKEN_AMOUNT = {"type": "string", "description": "Token amount as a positive integer. The maximum that may be taken."}
+_TOKEN_AMOUNT = {"type": "string", "description": "Token amount in base units (18 decimals) as a positive integer. The maximum that may be taken."}
 
 TOOLS = [
     _tool(
@@ -854,14 +939,18 @@ TOOLS = [
 
 
 def serve(server: HookServer, stdin, stdout) -> None:
+    framing: dict = {"mode": "headers"}
     while True:
-        message = read_message(stdin)
+        message = read_message(stdin, framing)
         if message is None:
             return
         response = server.handle(message)
         if response is None:
             continue
-        stdout.write(encode_message(response))
+        if framing["mode"] == "lines":
+            stdout.write(json.dumps(response, separators=(",", ":")).encode() + b"\n")
+        else:
+            stdout.write(encode_message(response))
         stdout.flush()
 
 
