@@ -16,6 +16,8 @@ import subprocess
 import sys
 from typing import Callable
 
+import positions
+
 ALLOWED_CHAINS = {31337, 84532}
 REFUSED_CHAINS = {1, 8453}
 PROTOCOL = "2024-11-05"
@@ -175,9 +177,11 @@ class SubprocessCast:
 class HookServer:
     def __init__(self, env: dict[str, str] | None = None, cast: Cast | None = None) -> None:
         env = os.environ if env is None else env
+        self.env = env
         self.rpc = env.get("MCP_RPC_URL", "")
         self.deployment_path = env.get("MCP_DEPLOYMENT", "")
-        self.private_key = env.get("MCP_PRIVATE_KEY") or env.get("PRIVATE_KEY") or None
+        key = env.get("MCP_PRIVATE_KEY") or env.get("PRIVATE_KEY") or None
+        self.private_key = key or None
         self.unlocked = env.get("MCP_UNLOCKED_ADDRESS") or None
         self.cast = cast if cast is not None else SubprocessCast(self.private_key)
         self._deployment: dict | None = None
@@ -228,6 +232,16 @@ class HookServer:
                 payload = self.claim_limit(arguments)
             elif name == "get_order":
                 payload = self.get_order(arguments)
+            elif name == "quote":
+                payload = self.quote(arguments)
+            elif name == "add_liquidity":
+                payload = self.add_liquidity(arguments)
+            elif name == "remove_liquidity":
+                payload = self.remove_liquidity(arguments)
+            elif name == "collect_fees":
+                payload = self.collect_fees(arguments)
+            elif name == "get_positions":
+                payload = self.get_positions(arguments)
             else:
                 return _tool_error(f"unknown tool {name}")
         except ToolError as exc:
@@ -364,7 +378,7 @@ class HookServer:
             return ["--unlocked", "--from", self.unlocked]
         if self.private_key:
             return ["--private-key", self.private_key]
-        raise ToolError("pass account, or set MCP_UNLOCKED_ADDRESS or MCP_PRIVATE_KEY")
+        raise ToolError("pass account, or set MCP_UNLOCKED_ADDRESS or PRIVATE_KEY")
 
     def _account(self, args: dict) -> str:
         account = args.get("account") or self.unlocked or ""
@@ -374,7 +388,257 @@ class HookServer:
             return account
         if self.private_key:
             return ""
-        raise ToolError("pass account, or set MCP_UNLOCKED_ADDRESS or MCP_PRIVATE_KEY")
+        raise ToolError("pass account, or set MCP_UNLOCKED_ADDRESS or PRIVATE_KEY")
+
+    def _signer_address(self, account: str) -> str:
+        if account:
+            return account
+        if not self.private_key:
+            raise ToolError("pass account, or set MCP_UNLOCKED_ADDRESS or PRIVATE_KEY")
+        text = self.cast(["wallet", "address", "--private-key", self.private_key]).strip()
+        if not _is_address(text):
+            raise ToolError("could not derive the signer address")
+        return text
+
+    def quote(self, args: dict) -> dict:
+        """Simulate a swap with eth_call. This does not send a transaction."""
+        doc = self._periphery()
+        quoter = doc.get("quoter")
+        if not quoter:
+            raise ToolError("set QUOTER to the v4 quoter")
+        zero_for_one = _as_bool(args.get("zeroForOne"))
+        amount = _as_int(args.get("amount"), "amount")
+        if amount <= 0 or amount > 2**128 - 1:
+            raise ToolError("amount must fit a positive uint128")
+        status = self.pool_status()
+        values = self._call_view(
+            quoter,
+            "quoteExactInputSingle((address,address,uint24,int24,address),bool,uint128,bytes)(uint256,uint256)",
+            self._key(doc),
+            str(zero_for_one).lower(),
+            str(amount),
+            "0x",
+        )
+        return {
+            "sent": False,
+            "zeroForOne": zero_for_one,
+            "amountIn": amount,
+            "amountOut": _int_at(values, 0),
+            "gasEstimate": _int_at(values, 1),
+            "fee": status["fee"],
+            "feeLabel": status["feeLabel"],
+            "regime": status["regime"],
+            "note": "amountOut is the quoter simulation after the hook fee. No transaction was sent.",
+        }
+
+    def add_liquidity(self, args: dict) -> dict:
+        doc = self._periphery()
+        manager = self._require(doc, "positionManager", "POSITION_MANAGER")
+        account = self._account(args)
+        recipient = self._signer_address(account)
+        spacing = int(doc["poolKey"]["tickSpacing"])
+        tick_lower, tick_upper = self._ticks(args, doc, spacing)
+        sqrt_price, _tick = self._slot0(doc)
+        liquidity, amount0_max, amount1_max = self._liquidity_request(args, sqrt_price, tick_lower, tick_upper)
+        approvals = self._permit_pair(doc, account, amount0_max, amount1_max)
+        param = self._abi(
+            "f((address,address,uint24,int24,address),int24,int24,uint256,uint128,uint128,address,bytes)",
+            self._key(doc),
+            str(tick_lower),
+            str(tick_upper),
+            str(liquidity),
+            str(amount0_max),
+            str(amount1_max),
+            recipient,
+            "0x",
+        )
+        plan = self._plan(positions.ACTIONS_MINT, param, doc)
+        deadline = self._deadline()
+        receipt = self._send(manager, "modifyLiquidities(bytes,uint256)", [plan, str(deadline)], account)
+        return {
+            "tx": receipt["tx"],
+            "approvals": approvals,
+            "tokenId": positions.minted_token_id(receipt["logs"]),
+            "tickLower": tick_lower,
+            "tickUpper": tick_upper,
+            "liquidity": liquidity,
+            "recipient": recipient,
+        }
+
+    def remove_liquidity(self, args: dict) -> dict:
+        return self._decrease(args, remove_all=args.get("liquidity") is None)
+
+    def collect_fees(self, args: dict) -> dict:
+        args = dict(args)
+        args["liquidity"] = 0
+        payload = self._decrease(args, remove_all=False)
+        payload["action"] = "collect_fees"
+        return payload
+
+    def get_positions(self, args: dict) -> dict:
+        doc = self._periphery()
+        manager = self._require(doc, "positionManager", "POSITION_MANAGER")
+        wallet = self._signer_address(self._account(args))
+        next_id = _int_at(self._call_view(manager, "nextTokenId()(uint256)"), 0)
+        start = max(1, next_id - 250)
+        found = []
+        hook = doc["hook"].lower()
+        for token_id in range(next_id - 1, start - 1, -1):
+            try:
+                owner = str(self._call_view(manager, "ownerOf(uint256)(address)", str(token_id))[0])
+            except ToolError:
+                continue
+            if owner.lower() != wallet.lower():
+                continue
+            info = self.cast(
+                [
+                    "call",
+                    manager,
+                    "getPoolAndPositionInfo(uint256)((address,address,uint24,int24,address),uint256)",
+                    str(token_id),
+                    "--rpc-url",
+                    self.rpc,
+                ]
+            )
+            if hook not in info.lower():
+                continue
+            packed = _int_at(_tokens(info), -1)
+            tick_lower, tick_upper = positions.decode_ticks(packed)
+            liquidity = _int_at(self._call_view(manager, "getPositionLiquidity(uint256)(uint128)", str(token_id)), 0)
+            found.append(
+                {
+                    "tokenId": token_id,
+                    "tickLower": tick_lower,
+                    "tickUpper": tick_upper,
+                    "liquidity": liquidity,
+                    "owner": owner,
+                }
+            )
+        return {"wallet": wallet, "positions": found, "truncated": next_id - 1 > 250}
+
+    def _decrease(self, args: dict, remove_all: bool) -> dict:
+        doc = self._periphery()
+        manager = self._require(doc, "positionManager", "POSITION_MANAGER")
+        account = self._account(args)
+        token_id = _as_int(args.get("tokenId"), "tokenId")
+        if token_id <= 0:
+            raise ToolError("tokenId must be positive")
+        if remove_all:
+            liquidity = _int_at(self._call_view(manager, "getPositionLiquidity(uint256)(uint128)", str(token_id)), 0)
+        else:
+            liquidity = _as_int(args.get("liquidity"), "liquidity")
+        if liquidity < 0:
+            raise ToolError("liquidity must be zero or positive")
+        param = self._abi(
+            "f(uint256,uint256,uint128,uint128,bytes)",
+            str(token_id),
+            str(liquidity),
+            "0",
+            "0",
+            "0x",
+        )
+        plan = self._plan(positions.ACTIONS_DECREASE, param, doc)
+        receipt = self._send(manager, "modifyLiquidities(bytes,uint256)", [plan, str(self._deadline())], account)
+        return {"tx": receipt["tx"], "tokenId": token_id, "liquidity": liquidity, "action": "remove_liquidity"}
+
+    def _ticks(self, args: dict, doc: dict, spacing: int) -> tuple[int, int]:
+        if args.get("tickLower") is not None or args.get("tickUpper") is not None:
+            lower = _as_int(args.get("tickLower"), "tickLower")
+            upper = _as_int(args.get("tickUpper"), "tickUpper")
+        else:
+            radius = _as_int(args.get("rangeTicks"), "rangeTicks")
+            _sqrt, tick = self._slot0(doc)
+            try:
+                lower, upper = positions.range_around(tick, radius, spacing)
+            except ValueError as exc:
+                raise ToolError(str(exc)) from exc
+        if lower >= upper:
+            raise ToolError("tickLower must be below tickUpper")
+        if lower % spacing or upper % spacing:
+            raise ToolError(f"ticks must be multiples of {spacing}")
+        return lower, upper
+
+    def _slot0(self, doc: dict) -> tuple[int, int]:
+        view = self._require(doc, "stateView", "STATE_VIEW")
+        values = self._call_view(view, "getSlot0(bytes32)(uint160,int24,uint24,uint24)", doc["poolId"])
+        return _int_at(values, 0), _int_at(values, 1)
+
+    def _liquidity_request(self, args: dict, sqrt_price: int, lower: int, upper: int) -> tuple[int, int, int]:
+        has_liquidity = args.get("liquidity") is not None
+        has_amounts = args.get("amount0") is not None or args.get("amount1") is not None
+        if has_liquidity and has_amounts:
+            raise ToolError("pass liquidity or amounts, not both")
+        if has_liquidity:
+            liquidity = _as_int(args.get("liquidity"), "liquidity")
+            if liquidity <= 0:
+                raise ToolError("liquidity must be positive")
+            return liquidity, positions.UINT128_MAX, positions.UINT128_MAX
+        amount0 = _as_int(args.get("amount0") or 0, "amount0")
+        amount1 = _as_int(args.get("amount1") or 0, "amount1")
+        if amount0 < 0 or amount1 < 0 or (amount0 == 0 and amount1 == 0):
+            raise ToolError("pass a positive amount0, amount1, or liquidity")
+        if amount0 > positions.UINT128_MAX or amount1 > positions.UINT128_MAX:
+            raise ToolError("amounts must fit uint128")
+        liquidity = positions.liquidity_for_amounts(
+            sqrt_price,
+            positions.sqrt_price_at_tick(lower),
+            positions.sqrt_price_at_tick(upper),
+            amount0,
+            amount1,
+        )
+        if liquidity <= 0:
+            raise ToolError("those amounts mint no liquidity in this range")
+        return liquidity, amount0, amount1
+
+    def _permit_pair(self, doc: dict, account: str, amount0: int, amount1: int) -> list[str]:
+        permit2 = doc.get("permit2") or positions.PERMIT2
+        manager = doc["positionManager"]
+        txs = []
+        for token, amount in ((doc["token0"], amount0), (doc["token1"], amount1)):
+            if amount == 0:
+                continue
+            erc20_amount = positions.UINT256_MAX if amount == positions.UINT128_MAX else amount
+            permit_amount = positions.UINT160_MAX if amount == positions.UINT128_MAX else amount
+            approved = self._send(token, "approve(address,uint256)", [permit2, str(erc20_amount)], account)
+            allowed = self._send(
+                permit2,
+                "approve(address,address,uint160,uint48)",
+                [token, manager, str(permit_amount), str(positions.UINT48_MAX)],
+                account,
+            )
+            txs.extend([approved["tx"], allowed["tx"]])
+        return txs
+
+    def _plan(self, actions: str, first_param: str, doc: dict) -> str:
+        close0 = self._abi("f(address)", doc["token0"])
+        close1 = self._abi("f(address)", doc["token1"])
+        return self._abi("f(bytes,bytes[])", actions, f"[{first_param},{close0},{close1}]")
+
+    def _abi(self, signature: str, *args: str) -> str:
+        text = self.cast(["abi-encode", signature, *args]).strip()
+        if not text.startswith("0x"):
+            raise ToolError("abi-encode failed")
+        return text
+
+    def _deadline(self) -> int:
+        text = self.cast(["block", "latest", "--rpc-url", self.rpc, "-f", "timestamp"]).strip()
+        return int(text.split()[0], 0) + 3600
+
+    def _periphery(self) -> dict:
+        self._guard_chain()
+        doc = self._doc()
+        if self._chain == 84532:
+            doc.setdefault("positionManager", positions.BASE_SEPOLIA_POSITION_MANAGER)
+            doc.setdefault("quoter", positions.BASE_SEPOLIA_QUOTER)
+            doc.setdefault("stateView", positions.BASE_SEPOLIA_STATE_VIEW)
+            doc.setdefault("permit2", positions.PERMIT2)
+        return doc
+
+    def _require(self, doc: dict, field: str, env_name: str) -> str:
+        value = doc.get(field)
+        if not value:
+            raise ToolError(f"set {env_name}")
+        return value
 
     def _key(self, doc: dict) -> str:
         key = doc["poolKey"]
@@ -383,10 +647,7 @@ class HookServer:
     def _doc(self) -> dict:
         if self._deployment is not None:
             return self._deployment
-        if not self.deployment_path:
-            raise ToolError("set MCP_DEPLOYMENT to the pool deployment file")
-        with open(self.deployment_path) as handle:
-            self._deployment = json.load(handle)
+        self._deployment = load_deployment(self.env)
         return self._deployment
 
     def _guard_chain(self) -> None:
@@ -405,6 +666,69 @@ class HookServer:
 
     def _err(self, ident, code: int, message: str) -> dict:
         return {"jsonrpc": "2.0", "id": ident, "error": {"code": code, "message": redact(message, self.private_key)}}
+
+
+def load_deployment(env: dict) -> dict:
+    """Pool file plus address env vars. Env wins when both are set. No key is read."""
+    doc: dict = {}
+    path = env.get("MCP_DEPLOYMENT") or ""
+    if path:
+        with open(path) as handle:
+            loaded = json.load(handle)
+        if not isinstance(loaded, dict):
+            raise ToolError("deployment file must be a JSON object")
+        doc = loaded
+    pool_key = doc.get("poolKey") or {}
+    if pool_key:
+        doc.setdefault("token0", pool_key.get("currency0", ""))
+        doc.setdefault("token1", pool_key.get("currency1", ""))
+        doc.setdefault("hook", pool_key.get("hooks", ""))
+    overlay = {
+        "HOOK": "hook",
+        "POOL_ID": "poolId",
+        "TOKEN0": "token0",
+        "TOKEN1": "token1",
+        "SWAP_ROUTER": "swapRouter",
+        "POSITION_MANAGER": "positionManager",
+        "QUOTER": "quoter",
+        "STATE_VIEW": "stateView",
+        "PERMIT2": "permit2",
+        "VOLATILITY_ORACLE": "volatilityOracle",
+        "PRICE_ORACLE": "oracle",
+        "SYMBOL0": "symbol0",
+        "SYMBOL1": "symbol1",
+        "POOL_MANAGER": "poolManager",
+    }
+    for env_name, field in overlay.items():
+        value = env.get(env_name)
+        if value:
+            doc[field] = value
+    if env.get("TICK_SPACING"):
+        doc["tickSpacing"] = int(env["TICK_SPACING"])
+    if not doc.get("poolKey") and doc.get("token0") and doc.get("token1") and doc.get("hook"):
+        fee = str(doc.get("fee") or "0x800000")
+        doc["poolKey"] = {
+            "currency0": doc["token0"],
+            "currency1": doc["token1"],
+            "fee": fee if fee.startswith("0x") else hex(int(fee)),
+            "tickSpacing": int(doc.get("tickSpacing") or 60),
+            "hooks": doc["hook"],
+        }
+    if doc.get("poolKey"):
+        if env.get("TOKEN0"):
+            doc["poolKey"]["currency0"] = env["TOKEN0"]
+        if env.get("TOKEN1"):
+            doc["poolKey"]["currency1"] = env["TOKEN1"]
+        if env.get("HOOK"):
+            doc["poolKey"]["hooks"] = env["HOOK"]
+        if env.get("TICK_SPACING"):
+            doc["poolKey"]["tickSpacing"] = int(env["TICK_SPACING"])
+        doc["poolKey"]["tickSpacing"] = int(doc["poolKey"]["tickSpacing"])
+    if not doc.get("hook") or not doc.get("poolId") or not doc.get("poolKey"):
+        raise ToolError("set MCP_DEPLOYMENT, or HOOK, POOL_ID, TOKEN0, and TOKEN1")
+    doc.setdefault("symbol0", "tSTOCK")
+    doc.setdefault("symbol1", "tUSDC")
+    return doc
 
 
 def _tool_error(message: str) -> dict:
@@ -431,22 +755,36 @@ _ACCOUNT = {"type": "string", "description": "Unlocked account that signs the tr
 _AMOUNT = {"type": "string", "description": "Exact input amount, as a positive integer."}
 _SIDE = {"type": "boolean", "description": "True sells token0 for token1."}
 
+_TICK = {"type": "integer", "description": "Tick boundary. Must be a multiple of the pool tick spacing."}
+_RANGE = {
+    "type": "integer",
+    "description": "Half-width in ticks around the current tick. Used when tickLower and tickUpper are omitted.",
+}
+_LIQUIDITY = {"type": "string", "description": "Position liquidity as a positive integer. Omit when passing token amounts."}
+_TOKEN_AMOUNT = {"type": "string", "description": "Token amount as a positive integer. The maximum that may be taken."}
+
 TOOLS = [
     _tool(
         "get_pool_status",
-        "NYSE regime, the trading fee a swap would pay, realized volatility, and the best resting ticks.",
+        "Read this before trading. Returns the NYSE session, whether the market is open, the trading fee a swap would pay, the volatility print, and the best resting limit ticks.",
         {},
         [],
     ),
     _tool(
+        "quote",
+        "Simulate one exact-input swap. Returns amountOut and the fee the pool would charge. Does not send a transaction.",
+        {"zeroForOne": _SIDE, "amount": _AMOUNT},
+        ["zeroForOne", "amount"],
+    ),
+    _tool(
         "place_market_order",
-        "Swap through the v4 router. During an open session, better resting orders fill first and LPs collect trading fees on the remainder.",
+        "Send a swap now. While the NYSE session is open, a better resting limit order fills first and LPs collect trading fees on the rest. While the session is closed or the feed is stale, the book is skipped.",
         {"account": _ACCOUNT, "zeroForOne": _SIDE, "amount": _AMOUNT},
         ["zeroForOne", "amount"],
     ),
     _tool(
         "place_limit_order",
-        "Rest a limit order on the hook. It fills only while the NYSE session is open and the oracle is fresh.",
+        "Rest a limit order at a tick. It fills only while the NYSE session is open and the price feed is fresh. zeroForOne true sells token0. Tick 0 is the 1:1 price on this pool.",
         {
             "account": _ACCOUNT,
             "zeroForOne": _SIDE,
@@ -457,21 +795,60 @@ TOOLS = [
     ),
     _tool(
         "cancel_limit_order",
-        "Return the unfilled input of an order to its maker.",
-        {"account": _ACCOUNT, "orderId": {"type": "string"}},
+        "Return the unfilled input of a resting limit order to its maker.",
+        {"account": _ACCOUNT, "orderId": {"type": "string", "description": "Order id returned by place_limit_order."}},
         ["orderId"],
     ),
     _tool(
         "claim_limit_order",
-        "Pay the maker the filled output of an order.",
-        {"account": _ACCOUNT, "orderId": {"type": "string"}},
+        "Pay the maker the filled output of a limit order.",
+        {"account": _ACCOUNT, "orderId": {"type": "string", "description": "Order id returned by place_limit_order."}},
         ["orderId"],
     ),
     _tool(
         "get_order",
-        "Read one order's remaining input and claimable output.",
-        {"orderId": {"type": "string"}},
+        "Read one limit order: remaining input and claimable output.",
+        {"orderId": {"type": "string", "description": "Order id returned by place_limit_order."}},
         ["orderId"],
+    ),
+    _tool(
+        "add_liquidity",
+        "Mint a new Uniswap v4 position NFT in this hook pool through PositionManager. Pass tickLower and tickUpper, or rangeTicks for a band around the current tick. Pass liquidity, or amount0 and amount1. This spends the wallet's tokens.",
+        {
+            "account": _ACCOUNT,
+            "tickLower": _TICK,
+            "tickUpper": _TICK,
+            "rangeTicks": _RANGE,
+            "liquidity": _LIQUIDITY,
+            "amount0": _TOKEN_AMOUNT,
+            "amount1": _TOKEN_AMOUNT,
+        },
+        [],
+    ),
+    _tool(
+        "remove_liquidity",
+        "Decrease liquidity on a position NFT the wallet owns. Pass tokenId and liquidity, or omit liquidity to remove the whole position. Tokens return to the wallet.",
+        {
+            "account": _ACCOUNT,
+            "tokenId": {"type": "string", "description": "Position NFT id from add_liquidity or get_positions."},
+            "liquidity": _LIQUIDITY,
+        },
+        ["tokenId"],
+    ),
+    _tool(
+        "collect_fees",
+        "Collect trading fees owed to a position NFT without removing its liquidity. Pass tokenId.",
+        {
+            "account": _ACCOUNT,
+            "tokenId": {"type": "string", "description": "Position NFT id."},
+        },
+        ["tokenId"],
+    ),
+    _tool(
+        "get_positions",
+        "List this pool's position NFTs owned by the wallet. Returns token id, ticks, and liquidity. Looks at the most recent 250 PositionManager ids.",
+        {"account": _ACCOUNT},
+        [],
     ),
 ]
 

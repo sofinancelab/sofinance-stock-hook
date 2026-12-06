@@ -1,0 +1,50 @@
+{
+  "mcpServers": {
+    "stock-hours-hook": {
+      "type": "stdio",
+      "command": "bash",
+      "args": ["script/run-mcp.sh"],
+      "env": {
+        "MCP_RPC_URL": "https://sepolia.base.org",
+        "HOOK": "0xb5b3b07413FD93aE301A79a159C3956C01F9D088",
+        "POOL_ID": "0x487114d6f663a7acb3923e03817e02a6b3fa8d9ce0efe5ba0a7acd2de822ccf5",
+        "TOKEN0": "0x44208186282608F114c2E2B324C206d2b2644621",
+        "TOKEN1": "0xB17f3Eddb6Ee753F82F8031F2Fa23D442b0b6c7F",
+        "SYMBOL0": "tSTOCK",
+        "SYMBOL1": "tUSDC",
+        "SWAP_ROUTER": "0x9C18c4c501361DB39781112b2D6bE48ebb81a14A",
+        "POSITION_MANAGER": "0x4B2C77d209D3405F41a037Ec6c77F7F5b8e2ca80",
+        "QUOTER": "0x5e6B8B8AFA7e5CEF6C09dd2A67aBA9FB12C75623",
+        "STATE_VIEW": "0x571291b572ed32ce6751a2cb2486ebee8defb9b4",
+        "PERMIT2": "0x000000000022D473030F116dDEE9F6B43aC78BA3",
+        "VOLATILITY_ORACLE": "0xA2B2480424E565658fc76233dFE1800C235C9cB4",
+        "PRICE_ORACLE": "0xaB8D5814b425800E2D413531e4EFA6b9917619Ce",
+        "POOL_MANAGER": "0x05E73354cFDd6745C338b50BcFDfA3Aa6fA03408",
+        "TICK_SPACING": "60"
+      }
+    },
+    "stock-hours-admin": {
+      "type": "stdio",
+      "command": "bash",
+      "args": ["script/run-admin-mcp.sh"],
+      "env": {
+        "MCP_RPC_URL": "https://sepolia.base.org",
+        "HOOK": "0xb5b3b07413FD93aE301A79a159C3956C01F9D088",
+        "POOL_ID": "0x487114d6f663a7acb3923e03817e02a6b3fa8d9ce0efe5ba0a7acd2de822ccf5",
+        "TOKEN0": "0x44208186282608F114c2E2B324C206d2b2644621",
+        "TOKEN1": "0xB17f3Eddb6Ee753F82F8031F2Fa23D442b0b6c7F",
+        "SYMBOL0": "tSTOCK",
+        "SYMBOL1": "tUSDC",
+        "SWAP_ROUTER": "0x9C18c4c501361DB39781112b2D6bE48ebb81a14A",
+        "POSITION_MANAGER": "0x4B2C77d209D3405F41a037Ec6c77F7F5b8e2ca80",
+        "QUOTER": "0x5e6B8B8AFA7e5CEF6C09dd2A67aBA9FB12C75623",
+        "STATE_VIEW": "0x571291b572ed32ce6751a2cb2486ebee8defb9b4",
+        "PERMIT2": "0x000000000022D473030F116dDEE9F6B43aC78BA3",
+        "VOLATILITY_ORACLE": "0xA2B2480424E565658fc76233dFE1800C235C9cB4",
+        "PRICE_ORACLE": "0xaB8D5814b425800E2D413531e4EFA6b9917619Ce",
+        "POOL_MANAGER": "0x05E73354cFDd6745C338b50BcFDfA3Aa6fA03408",
+        "TICK_SPACING": "60"
+      }
+    }
+  }
+}

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -56,11 +57,19 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Send one keeper or oracle-owner transaction. Not an MCP tool.")
     parser.add_argument("--rpc", required=True)
     parser.add_argument("--deployment", required=True)
-    parser.add_argument("--secret-file", required=True)
+    parser.add_argument("--secret-file", default=None, help="Optional if PRIVATE_KEY is set. Never printed.")
     parser.add_argument("action", choices=["volatility", "age-print", "fresh-print"])
     parser.add_argument("value", nargs="?", default=None, help="bps for volatility")
     args = parser.parse_args()
-    secret = load_secret(args.secret_file)
+    env_key = os.environ.get("PRIVATE_KEY") or os.environ.get("MCP_PRIVATE_KEY") or ""
+    if env_key:
+        if not env_key.startswith("0x") or len(env_key) != 66:
+            raise SystemExit("PRIVATE_KEY is not a usable key")
+        secret = env_key
+    elif args.secret_file:
+        secret = load_secret(args.secret_file)
+    else:
+        raise SystemExit("set PRIVATE_KEY or pass --secret-file")
     doc = json.loads(pathlib.Path(args.deployment).read_text())
     rpc = args.rpc
     print("KEEPER  not an MCP tool")

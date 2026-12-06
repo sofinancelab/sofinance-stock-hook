@@ -66,7 +66,7 @@ Sourcify reports an exact match for [StockHoursHook](https://repo.sourcify.dev/c
 
 Four pieces sit on the same hook:
 
-1. **MCP market orders.** `mcp/server.py` is a stdio JSON-RPC server. An agent can read the pool, send a market swap, rest a limit order, cancel the remainder, or claim filled output. The server uses `cast`. It accepts an unlocked Anvil account or `MCP_PRIVATE_KEY`, and it refuses chain ids 1 and 8453.
+1. **MCP trading tools.** `mcp/server.py` is a stdio JSON-RPC server named `stock-hours-hook`. An agent can read the pool, quote a swap, send a market swap, rest a limit order, cancel the remainder, claim filled output, mint a position, decrease it, collect trading fees, and list the wallet's positions. `mcp/admin_server.py` is a separate server named `stock-hours-admin`. Its tools are labeled ADMIN DEMO ONLY. They post a volatility print or move the mock stock print. They are not trading tools. Both servers use `cast`. They accept an unlocked Anvil account, `PRIVATE_KEY`, or `MCP_PRIVATE_KEY`, and they refuse chain ids 1 and 8453.
 2. **Market-hours limit orders.** A resting order fills only while the NYSE session is open and the price feed is fresh. A closed session or a stale oracle leaves the order untouched and the swap goes to the pool.
 3. **Same-stock LP collecting trading fees.** Two tokenized issuers of one stock, `tTSLAx` and `tTSLA`, share a pool. A market swap fills any better resting order first. The rest trades in the pool, and LPs collect trading fees on that remainder.
 4. **Dynamic fees and a keeper.** The trading fee is 0.30% while the session is open, 1% while it is closed, and 3% when the oracle is stale. A pool can also scale the open fee from realized volatility. `keeper/volatility_keeper.py` submits that number.
@@ -81,11 +81,60 @@ bash script/demo-agentic-markets.sh
 
 `bash script/demo-agentic-markets.sh` boots local Anvil, deploys the hook, the volatility oracle, and the same-stock pool, runs the keeper, and drives two agents through the MCP server. It checks the closed 1% fee, the open priority fill, the higher volatility fee, and the stale 3% fee. It does not broadcast to a public network.
 
-The server reads `MCP_RPC_URL` and `MCP_DEPLOYMENT`. That file is what `script/DeployAgentDemo.s.sol` or `DeployBaseSepolia` writes. Each tool call can name an unlocked account. `MCP_PRIVATE_KEY` is the fallback, and the server does not print it. Allowed chain ids are 31337 and 84532.
+The server reads `MCP_RPC_URL` and either `MCP_DEPLOYMENT` or the address variables in `.mcp.json`. `MCP_DEPLOYMENT` is the file `script/DeployAgentDemo.s.sol` or `DeployBaseSepolia` writes, and it is gitignored. Address variables override that file. Each tool call can name an unlocked account. `PRIVATE_KEY` or `MCP_PRIVATE_KEY` is the fallback, and the server does not print it. A blank key is treated as unset. Allowed chain ids are 31337 and 84532.
 
 ```bash
 MCP_RPC_URL=http://127.0.0.1:18548 MCP_DEPLOYMENT=deployments/anvil-demo.json python3 mcp/server.py
 ```
+
+## Use with Claude Code
+
+Copy `.env.example` to `.env` and set `PRIVATE_KEY` only in that file. `.env` is gitignored. Do not put the key in `.mcp.json`, in a commit, or on a command line.
+
+`script/run-mcp.sh` and `script/run-admin-mcp.sh` source `.env` and then start the server. Claude Code loads the committed `.mcp.json` from the repo root. That file has the Base Sepolia RPC URL and the contract addresses. It does not have a key.
+
+To register the same servers by hand:
+
+```bash
+claude mcp add --transport stdio --scope project stock-hours-hook -- bash script/run-mcp.sh
+claude mcp add --transport stdio --scope project stock-hours-admin -- bash script/run-admin-mcp.sh
+```
+
+If the checkout already contains `.mcp.json`, keep its `env` block. The trading server is `stock-hours-hook`. The admin server is `stock-hours-admin`. On Base Sepolia the official PositionManager, Quoter, and StateView are filled in when those variables are unset. A local Anvil pool still needs `POSITION_MANAGER` set to the address that deployment created.
+
+`MockPriceOracle.owner` is immutable. Only that owner can move the mock print. A keeper cannot. `admin_set_volatility` calls `updateVolatility` and does not change hook ownership. `script/demo_keeper_send.py` reads `PRIVATE_KEY` from the environment, and `--secret-file` is the fallback.
+
+```json
+{
+  "mcpServers": {
+    "stock-hours-hook": {
+      "type": "stdio",
+      "command": "bash",
+      "args": ["script/run-mcp.sh"],
+      "env": {
+        "MCP_RPC_URL": "https://sepolia.base.org",
+        "HOOK": "0xb5b3b07413FD93aE301A79a159C3956C01F9D088",
+        "POOL_ID": "0x487114d6f663a7acb3923e03817e02a6b3fa8d9ce0efe5ba0a7acd2de822ccf5",
+        "TOKEN0": "0x44208186282608F114c2E2B324C206d2b2644621",
+        "TOKEN1": "0xB17f3Eddb6Ee753F82F8031F2Fa23D442b0b6c7F",
+        "SYMBOL0": "tSTOCK",
+        "SYMBOL1": "tUSDC",
+        "SWAP_ROUTER": "0x9C18c4c501361DB39781112b2D6bE48ebb81a14A",
+        "POSITION_MANAGER": "0x4B2C77d209D3405F41a037Ec6c77F7F5b8e2ca80",
+        "QUOTER": "0x5e6B8B8AFA7e5CEF6C09dd2A67aBA9FB12C75623",
+        "STATE_VIEW": "0x571291b572ed32ce6751a2cb2486ebee8defb9b4",
+        "PERMIT2": "0x000000000022D473030F116dDEE9F6B43aC78BA3",
+        "VOLATILITY_ORACLE": "0xA2B2480424E565658fc76233dFE1800C235C9cB4",
+        "PRICE_ORACLE": "0xaB8D5814b425800E2D413531e4EFA6b9917619Ce",
+        "POOL_MANAGER": "0x05E73354cFDd6745C338b50BcFDfA3Aa6fA03408",
+        "TICK_SPACING": "60"
+      }
+    }
+  }
+}
+```
+
+The admin entry in `.mcp.json` uses `script/run-admin-mcp.sh` and the same addresses.
 
 ## How a swap is priced
 
