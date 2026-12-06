@@ -4,7 +4,7 @@ A Uniswap v4 hook for tokenized-stock pools. Stock tokens (Coinbase "c" tokens o
 
 This hook makes that trade expensive. While the session is open and the feed is fresh, the pool charges its base trading fee. When the session is closed, it charges a higher trading fee. When the feed is stale or cannot be read, it charges the highest trading fee. LPs collect that trading fee for carrying the position. The hook does not move liquidity and it does not revert a swap because the oracle is down.
 
-Built for [SoFinance](https://sofinancelab.xyz), a self-custodial same-stock LP tool. Intended for the ETHGlobal Agentic Markets Uniswap prize and the Base Stocks Maxxing hackathon. Public-network scripts run only on Base Sepolia, chain id 84532. A local Anvil script deploys to chain id 31337 for development. Nothing in this repo has been deployed.
+Built for [SoFinance](https://sofinancelab.xyz), a self-custodial same-stock LP tool. Intended for the ETHGlobal Agentic Markets Uniswap prize and the Base Stocks Maxxing hackathon. Public-network scripts run only on Base Sepolia, chain id 84532. A local Anvil script deploys to chain id 31337 for development. The Base Sepolia addresses are under Live on Base Sepolia. No key is stored in this repo.
 
 ## Submission history
 
@@ -13,6 +13,54 @@ The pre-hackathon base is commit `1762f354ba1ea108f8dda77ec95d4a9c22440f87` (202
 ETHGlobal Agentic Markets Continuity ("Ship a Feature") starts at 2026-12-03 13:00 (UTC+8), which is 2026-12-03 05:00 UTC. Every commit after `1762f354` is after that kickoff. The first is `9e06323ff3b3763b20c619e7fb15f490688f0b57` (2026-12-03 05:19 UTC). Those commits add the realized-volatility oracle and keeper, market-hours limit orders, and the MCP server. The history is one line of small commits. It is not squashed.
 
 The post-kickoff commits were written with Cursor's cloud agent (Grok). Git records the author as `Cursor Agent <cursoragent@cursor.com>` and a `Co-authored-by: sofinancelab <sofinancelab@gmail.com>` trailer. The initial commit `304f02c` is `Cursor <noreply@cursor.com>`. The pre-hackathon hook commits use the same Cursor Agent author. `forge test`, the keeper tests, the MCP tests, and the local Anvil demo were run on this tree.
+
+## Live on Base Sepolia
+
+Broadcast on 2026-12-06 to chain id 84532, from `script/DeployBaseSepolia.s.sol` and then `script/LiveBaseSepolia.s.sol`. The NYSE regular session was closed that day (Sunday). The scripts did not change the chain clock.
+
+`quoteFee` on the new pool read regime closed and a 1.00% trading fee right after initialize. A swap paid that fee. The keeper then posted 8000 bps of realized volatility. Because the closed fee was already equal to the 1% volatility cap, the demo raised that cap to 2% first, and the next swap paid 2.00%. The mock print was then set five days old, a swap paid the 3.00% stale trading fee, and the print was refreshed so the pool reads 2.00% again.
+
+A second account rested a limit order at tick 0. The following swap left it unfilled (`inputRemaining` 4e14, `outputClaimable` 0). The stale swap left the same order unfilled. That is the closed-session guard and the stale-feed guard. An open-session priority fill runs only while `marketOpen` is true. It did not run on this broadcast. The open-session fill is the local Anvil demo, `script/demo-agentic-markets.sh`.
+
+The MCP server then drove the same pool. The second account rested order 2. The deployer swapped. The order stayed live with its full input remaining, regime still closed, trading fee still 2.00%.
+
+Pool id `0x487114d6f663a7acb3923e03817e02a6b3fa8d9ce0efe5ba0a7acd2de822ccf5`. Owner `0x4c685c248ce7144f9C64b0DC18BE7cc21AE39196`. Second account `0x1Ca174a3710B2039B8e5EddEfa90cFf50A67d76e`.
+
+| Contract | Address | Transaction |
+| --- | --- | --- |
+| PoolManager (existing) | [0x05E73354cFDd6745C338b50BcFDfA3Aa6fA03408](https://sepolia.basescan.org/address/0x05E73354cFDd6745C338b50BcFDfA3Aa6fA03408) | |
+| LimitOrderBook | [0xb1025603dDf764f867B45a0E9F226700464e3Ce6](https://sepolia.basescan.org/address/0xb1025603dDf764f867B45a0E9F226700464e3Ce6) | [create](https://sepolia.basescan.org/tx/0xda445787a6f82f55ac717eef5366a422de50cb1a608c02c6ebf3b4e03890f412) |
+| StockHoursHook | [0xb5b3b07413FD93aE301A79a159C3956C01F9D088](https://sepolia.basescan.org/address/0xb5b3b07413FD93aE301A79a159C3956C01F9D088) | [create](https://sepolia.basescan.org/tx/0x3188946b89a440c26129d41b929b76e004d79f449bc2b5481c1fd516f006f0eb) |
+| VolatilityOracle | [0xA2B2480424E565658fc76233dFE1800C235C9cB4](https://sepolia.basescan.org/address/0xA2B2480424E565658fc76233dFE1800C235C9cB4) | [create](https://sepolia.basescan.org/tx/0x57df89b5c931dfcd835fdfcd4c396248767a83ddf7e17f68176bc2417fd8dc6b) |
+| MockPriceOracle | [0xaB8D5814b425800E2D413531e4EFA6b9917619Ce](https://sepolia.basescan.org/address/0xaB8D5814b425800E2D413531e4EFA6b9917619Ce) | [create](https://sepolia.basescan.org/tx/0x3826e8976686d7ef4d1fc8c99e5e57b55dc102bc68045e3275079e3948f77012) |
+| tSTOCK | [0x44208186282608F114c2E2B324C206d2b2644621](https://sepolia.basescan.org/address/0x44208186282608F114c2E2B324C206d2b2644621) | [create](https://sepolia.basescan.org/tx/0xc10b802f103512674554d5a3817c58b59106b227eb60b1b6738a2c2ddf22cfcb) |
+| tUSDC | [0xB17f3Eddb6Ee753F82F8031F2Fa23D442b0b6c7F](https://sepolia.basescan.org/address/0xB17f3Eddb6Ee753F82F8031F2Fa23D442b0b6c7F) | [create](https://sepolia.basescan.org/tx/0xe327a3520f7d5687835e8a54ff07cbdba7e16a74d8c6b16a3b86130a2185200a) |
+| PoolSwapTest | [0x9C18c4c501361DB39781112b2D6bE48ebb81a14A](https://sepolia.basescan.org/address/0x9C18c4c501361DB39781112b2D6bE48ebb81a14A) | [create](https://sepolia.basescan.org/tx/0x45df50f867eb76c5f800bcded17c60cf8a6798eff28d0a2cccb1ebd1c391bd02) |
+| PoolModifyLiquidityTest | [0xE8aEcb0B2D2C031caee21BB0E90BB35D8e91758e](https://sepolia.basescan.org/address/0xE8aEcb0B2D2C031caee21BB0E90BB35D8e91758e) | [create](https://sepolia.basescan.org/tx/0x5f5c1bd37c9467c4566202f4a121be2cefc8fe993d235b6391e2d50048d4434f) |
+
+Initialize: [0x2a1907be4fadf1dcfc64576b84f705e0440ee4c1dc3a8132c1d6e9c9a8ac1e2a](https://sepolia.basescan.org/tx/0x2a1907be4fadf1dcfc64576b84f705e0440ee4c1dc3a8132c1d6e9c9a8ac1e2a).
+
+| Step | Transaction |
+| --- | --- |
+| Keeper authorized | [setKeeper](https://sepolia.basescan.org/tx/0x716e96a1ad055d737f857d6d05e548f63ce1e4af01aca315b82419f1c28e78f2) |
+| Pool registered | [configurePool](https://sepolia.basescan.org/tx/0x19237f357d0bd065d48048a215d7466d8fd5884c90c3f4bdc89f877821a80329) |
+| Volatility schedule, 1% cap | [configureVolatility](https://sepolia.basescan.org/tx/0xac1922709c410d4d06f05c66456d5d4b7f90b6d20aaf2377319bd7df1f708491) |
+| Fresh mock print | [set](https://sepolia.basescan.org/tx/0xf9f1ae0e77699c813b52c8d10c9534dac895c0628d9e31d3c51f72ab573b0649) |
+| Volatility print, 2000 bps | [updateVolatility](https://sepolia.basescan.org/tx/0x754726945db79114ac9900f5ceeb8ee041bb44a8adb9164a4daf5eef6d31a328) |
+| Liquidity around tick 0 | [modifyLiquidity](https://sepolia.basescan.org/tx/0xab37c8a9294ead9cdb6c64ec8fa740b3444a079504782cc307ba5fe6931586df) |
+| Closed-session swap, 1.00% | [swap](https://sepolia.basescan.org/tx/0x5d2553f5d1fcd576c50a2971b59e8f9c9ed7b2537cd9494706a3a6e148868a53) |
+| Volatility cap raised to 2% | [configureVolatility](https://sepolia.basescan.org/tx/0x46bea1776b41f5977b4130958f61ef9f62846364bb77cdab9c8d79fda14a31b7) |
+| Volatility print, 8000 bps | [updateVolatility](https://sepolia.basescan.org/tx/0x315370abaf912fb748be0bdafdbb6c38d14f78c054ba6e4ba30fcdf39cde466e) |
+| Dynamic-fee swap, 2.00% | [swap](https://sepolia.basescan.org/tx/0x340da82b2f356dd90ac7140bbc247b054696c26a921c08b3294073b2a12408fc) |
+| Limit order 1 placed | [placeLimitOrder](https://sepolia.basescan.org/tx/0x7e7fd35b9e94970cd7d2776eda379975a2b3106b746ecb33d56f5a1d66089996) |
+| Closed-session swap, order still resting | [swap](https://sepolia.basescan.org/tx/0xa9c6968c2c6a59377c14127025f10488c49fbb1c8f006cbfc45f35c289383caf) |
+| Mock print aged five days | [set](https://sepolia.basescan.org/tx/0x8e1693635f2b652798d2a354852c2fb30dddbcc6b924781bd61a22e01e09c686) |
+| Stale swap, 3.00%, order still resting | [swap](https://sepolia.basescan.org/tx/0xc591a823b916f65068b037c4e47f279d105905eec6889cb42792d6c308596d80) |
+| Mock print refreshed | [set](https://sepolia.basescan.org/tx/0xb54636a1fab35238ab88dd68c627ba5887c9689149f3e33089a03f0ce2f506b6) |
+| MCP limit order 2 | [placeLimitOrder](https://sepolia.basescan.org/tx/0x71cb3af7114e424bf1ed9c23e256c13c9b2626c0edf3536ed3148923ba34845d) |
+| MCP swap, order 2 still resting | [swap](https://sepolia.basescan.org/tx/0x8c6f0bb1e5be8167e64b2f74b78373353c10100c5ac08562ab35bf7162c8b239) |
+
+Sourcify reports an exact match for [StockHoursHook](https://repo.sourcify.dev/contracts/full_match/84532/0xb5b3b07413fd93ae301a79a159c3956c01f9d088/), [VolatilityOracle](https://repo.sourcify.dev/contracts/full_match/84532/0xa2b2480424e565658fc76233dfe1800c235c9cb4/), [LimitOrderBook](https://repo.sourcify.dev/contracts/full_match/84532/0xb1025603ddf764f867b45a0e9f226700464e3ce6/), and [MockPriceOracle](https://repo.sourcify.dev/contracts/full_match/84532/0xab8d5814b425800e2d413531e4efa6b9917619ce/). Basescan verification was not submitted: the verifier requires `ETHERSCAN_API_KEY`, and this environment does not have one.
 
 ## What an agent can do
 
@@ -330,7 +378,7 @@ The tests cover regime transitions, both 2026 DST boundaries, the 2026 and 2027 
 
 ## Deploy
 
-`DeployBaseSepolia`, `ConfigurePool`, and `InitializePool` revert unless the chain id is 84532. They use the official Uniswap v4 PoolManager on Base Sepolia, `0x05E73354cFDd6745C338b50BcFDfA3Aa6fA03408`, from the Base Sepolia row of the Uniswap v4 deployments page: <https://developers.uniswap.org/docs/protocols/v4/deployments>. The address is hardcoded. There is no environment override. No key in this repo is funded, and these commands are not meant to be run until one is. The tests do not broadcast to a public network.
+`DeployBaseSepolia`, `ConfigurePool`, and `InitializePool` revert unless the chain id is 84532. They use the official Uniswap v4 PoolManager on Base Sepolia, `0x05E73354cFDd6745C338b50BcFDfA3Aa6fA03408`, from the Base Sepolia row of the Uniswap v4 deployments page: <https://developers.uniswap.org/docs/protocols/v4/deployments>. The address is hardcoded. There is no environment override. No key is stored in this repo. The broadcast that opened the demo pool is recorded under Live on Base Sepolia. The tests do not broadcast to a public network.
 
 `DeployBaseSepolia` opens the demo pool from the owner key. The broadcaster is the constructor owner. It calls `setDefaults`, deploys two test tokens, calls `configurePool`, deploys `VolatilityOracle`, authorizes the broadcaster as a keeper, calls `configureVolatility` (1% cap between 20% and 80% annualized) and stores a fresh 20% print, then calls `PoolManager.initialize` itself with `DYNAMIC_FEE_FLAG` (`0x800000`). `configurePool` has to come first: `afterInitialize` reverts `PoolNotRegistered` otherwise. A router or the PositionManager is `sender` inside `afterInitialize`, and that reverts `NotOwner`. No liquidity is added. When the script deploys the mock oracle, it pushes one test print after initialize. The hook has no other post-initialize setter. If `HOOK_OWNER` is a different address, `transferOwnership` is the last call. That address must `acceptOwnership` before it can change the pool. The pool already exists. Passing `HOOK_OWNER` as the constructor owner reverts `NotOwner` on `setDefaults`. The CREATE2 address is mined with the constructor owner, which is the broadcaster. The mined flags are `0x1088` (`afterInitialize`, `beforeSwap`, and `beforeSwapReturnDelta`). `LimitOrderBook` is linked into the hook, and its address is recorded in the deployment file.
 
@@ -342,7 +390,7 @@ The script logs the hook, the PoolKey (`currency0`, `currency1`, `fee`, `tickSpa
 python3 script/fill_base_sepolia_deployment.py
 ```
 
-That fills `initializeTx` from the `PoolManager.initialize` receipt and checks the log against the file. The file is local output. It is not a public deployment.
+That fills `initializeTx` from the `PoolManager.initialize` receipt and checks the log against the file. The file is local output. The addresses and transaction hashes are copied into Live on Base Sepolia.
 
 `ConfigurePool` and `InitializePool` are for a later pool. `InitializePool` also calls `PoolManager.initialize` from the owner key. Register that pool before initializing it.
 
@@ -400,7 +448,7 @@ The tests do not broadcast to a public network. `test_factoryDeployHasHookFlags`
 - The price path does not look at how far the print moved. A halt, a split, or a bad print inside the staleness window still charges the base fee during the session, unless the pool has a volatility schedule. That schedule scales the trading fee from realized volatility. It does not read the price level. Pyth's confidence cap is the exception on that adapter: a too-wide interval is the stale fee.
 - `MockPriceOracle` must be replaced with a Chainlink or Pyth adapter before anyone treats the fee as driven by a live print. On Base, the Chainlink adapter needs the L2 sequencer uptime feed and a grace period.
 - The Base Sepolia PoolManager address is hardcoded from the Uniswap deployments page cited above. Check that page again before broadcasting, and change the constant if Uniswap has moved it.
-- Public-network scripts stay on Base Sepolia. This tree has not been broadcast to a public network.
+- Public-network scripts stay on Base Sepolia. The one public broadcast is the Base Sepolia demo under Live on Base Sepolia.
 
 ## Layout
 
