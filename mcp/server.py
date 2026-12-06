@@ -177,8 +177,8 @@ def _token_moves(logs: list, wallet: str, doc: dict, env: dict) -> dict:
     """Net ERC-20 transfers into the wallet in one receipt, keyed by symbol, in base units."""
     key = doc.get("poolKey") or {}
     symbols = {
-        str(key.get("currency0", "")).lower(): env.get("SYMBOL0", "token0"),
-        str(key.get("currency1", "")).lower(): env.get("SYMBOL1", "token1"),
+        str(key.get("currency0", "")).lower(): doc.get("symbol0") or env.get("SYMBOL0", "token0"),
+        str(key.get("currency1", "")).lower(): doc.get("symbol1") or env.get("SYMBOL1", "token1"),
     }
     padded = "0x" + wallet.lower()[2:].rjust(64, "0")
     moves: dict = {}
@@ -336,7 +336,18 @@ class HookServer:
             "volatilityStale": _bool_at(status, 20),
             "volatilityEnabled": _bool_at(status, 19),
             "book": {"sellToken0": sell0, "sellToken1": sell1},
+            **self._price_fields(),
         }
+
+    def _price_fields(self) -> dict:
+        """Current tick and price from StateView when one is configured."""
+        try:
+            doc = self._periphery()
+            sqrt_price, tick = self._slot0(doc)
+        except (ToolError, KeyError, ValueError):
+            return {}
+        price = (sqrt_price / 2**96) ** 2
+        return {"tick": tick, "price": round(price, 6), "priceNote": "token1 per token0"}
 
     def place_market(self, args: dict) -> dict:
         self._guard_chain()
@@ -579,6 +590,8 @@ class HookServer:
             packed = _int_at(_tokens(info), -1)
             tick_lower, tick_upper = positions.decode_ticks(packed)
             liquidity = _int_at(self._call_view(manager, "getPositionLiquidity(uint256)(uint128)", str(token_id)), 0)
+            if liquidity == 0:
+                continue
             found.append(
                 {
                     "tokenId": token_id,
@@ -588,7 +601,7 @@ class HookServer:
                     "owner": owner,
                 }
             )
-        return {"wallet": wallet, "positions": found, "truncated": next_id - 1 > window}
+        return {"wallet": wallet, "positions": found}
 
     def _decrease(self, args: dict, remove_all: bool) -> dict:
         doc = self._periphery()
@@ -763,6 +776,8 @@ def load_deployment(env: dict) -> dict:
         if not isinstance(loaded, dict):
             raise ToolError("deployment file must be a JSON object")
         doc = loaded
+    if doc.get("priceOracle") and not doc.get("oracle"):
+        doc["oracle"] = doc["priceOracle"]
     pool_key = doc.get("poolKey") or {}
     if pool_key:
         doc.setdefault("token0", pool_key.get("currency0", ""))
