@@ -1,0 +1,7 @@
+timestamp,price
+# One daily step. The alternating print is the fixture in keeper/test_volatility.py.
+1781703000,100
+1781789400,110
+1781875800,100
+1781962200,110
+1782048600,100

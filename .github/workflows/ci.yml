@@ -1,0 +1,32 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: 1.10.0
+      - name: forge test
+        run: forge test
+      - name: broadcast DeployAnvil on a local anvil
+        run: bash script/ci-anvil-deploy.sh
+      - name: rehearse the Base Sepolia demo pool on a local anvil
+        run: bash script/verify-base-sepolia-anvil.sh
+      - name: volatility keeper unit tests
+        run: python3 keeper/test_volatility.py
+      - name: mcp server unit tests
+        run: python3 mcp/test_server.py
+      - name: submit realized volatility on a local anvil
+        run: bash script/ci-anvil-volatility.sh
+      - name: fill a resting limit order on a local anvil
+        run: bash script/ci-anvil-limit.sh
+      - name: agent-to-agent demo on a local anvil
+        run: bash script/demo-agentic-markets.sh
